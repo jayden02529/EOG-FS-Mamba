@@ -1,17 +1,16 @@
-"""Fast-Slow Dual-Scale Causal Decoupled Mamba v2 (FS-Mamba v2).
+"""Fast-Slow Dual-Scale Causal Decoupled Mamba v2 (FS-Mamba v2 - Fixed).
 
-Key Module 2 upgrades over v1:
-  1. Explicit Input Specialization:
-       - Fast Branch (Multi-Scale Causal TCN): operates strictly on drift-immune
-         fast quasi-DC (0.03 Hz) + velocity stream [ch 2:6].
-       - Slow Branch (Causal Mamba SSM): operates on dual-scale quasi-DC stream
-         [ch 0:4] to track sustained fixation plateaus and residual slow drift.
+Design:
+  1. Full-Channel Selective Awareness:
+       - Both Fast Branch (Multi-Scale Causal TCN) and Slow Branch (Causal Mamba SSM)
+         receive all input channels so Mamba's input-dependent step size `dt(x_t)` can
+         use transient velocity cues to gate saccades vs. fixations/blinks.
   2. Saccade-Aware Adaptive Gated Fusion:
-       - Gate is conditioned on [h_fast, h_slow, vel_mag] so saccadic jumps route
-         through the fast branch while fixations/blinks leverage slow-branch stability.
-  3. Explicit Physical Residual Drift Decoupling:
-       - Slow branch estimates residual drift `drift_hat` in angle space and explicitly
-         subtracts it from the fused gaze prediction: pred = (raw_gaze - drift_hat) * s + b.
+       - Gate is conditioned on `[h_fast, h_slow, vel_mag]`.
+  3. Supervised Explicit Residual Drift Decoupling:
+       - `drift_head` predicts normalized slow baseline drift (directly supervised by
+         injected `syn_drift` + temporal smoothness) and maps it to angle space via
+         `drift_to_angle` to explicitly subtract residual drift from `raw_gaze`.
 """
 
 from __future__ import annotations
@@ -20,14 +19,13 @@ from typing import Dict, Tuple
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
 
 from models.fs_mamba_v1 import MultiScaleFastTCN
 from models.mamba_v0 import CausalMambaBlock
 
 
 class FSMambaV2(nn.Module):
-    """Explicitly Decoupled Fast-Slow Causal Mamba with Residual Drift Subtraction."""
+    """Fast-Slow Causal Mamba with Velocity-Aware Gating & Supervised Residual Drift Subtraction."""
 
     def __init__(
         self,
@@ -43,31 +41,20 @@ class FSMambaV2(nn.Module):
         super().__init__()
         self.in_channels = in_channels
 
-        # Channel routing for standard 6-channel EOG layout:
-        #   [qdc_slow(0:2), qdc_fast(2:4), vel(4:6), (optional head_pose 6:)]
+        # Velocity slice in standard 6-channel EOG layout: [qdc_slow(0:2), qdc_fast(2:4), vel(4:6)]
         if in_channels >= 6:
-            extra_ch = in_channels - 6
-            self.fast_idx = list(range(2, 6)) + list(range(6, in_channels))
-            self.slow_idx = list(range(0, 4)) + list(range(6, in_channels))
             self.vel_slice = (4, 6)
         elif in_channels >= 4:
-            self.fast_idx = list(range(2, in_channels))
-            self.slow_idx = list(range(0, 2))
             self.vel_slice = (2, 4)
         else:
-            self.fast_idx = list(range(in_channels))
-            self.slow_idx = list(range(in_channels))
             self.vel_slice = None
 
-        fast_in_ch = len(self.fast_idx)
-        slow_in_ch = len(self.slow_idx)
+        # Fast branch: multi-scale causal TCN over full input channels
+        self.fast_branch = MultiScaleFastTCN(in_channels, d_model, dropout=dropout)
 
-        # Fast branch: drift-immune transient saccade dynamics
-        self.fast_branch = MultiScaleFastTCN(fast_in_ch, d_model, dropout=dropout)
-
-        # Slow branch: long-range quasi-DC gaze baseline & slow drift tracking
+        # Slow branch: causal Mamba SSM over full input channels (preserves velocity-driven dt gating)
         self.slow_in = nn.Sequential(
-            nn.Linear(slow_in_ch, d_model),
+            nn.Linear(in_channels, d_model),
             nn.LayerNorm(d_model),
             nn.SiLU(),
         )
@@ -86,14 +73,14 @@ class FSMambaV2(nn.Module):
         )
         self.slow_norm = nn.LayerNorm(d_model)
 
-        # Explicit residual drift head (small init so training starts cleanly near 0 drift)
+        # Supervised drift head (predicts normalized slow drift) + zero-init projection to angle space
         self.drift_head = nn.Sequential(
             nn.Linear(d_model, d_model // 2),
             nn.SiLU(),
             nn.Linear(d_model // 2, 2),
         )
-        nn.init.zeros_(self.drift_head[-1].weight)
-        nn.init.zeros_(self.drift_head[-1].bias)
+        self.drift_to_angle = nn.Linear(2, 2, bias=False)
+        nn.init.zeros_(self.drift_to_angle.weight)
 
         # Saccade-aware adaptive gate conditioned on [h_fast, h_slow, vel_mag]
         self.gate_proj = nn.Linear(d_model * 2 + 1, d_model)
@@ -111,7 +98,11 @@ class FSMambaV2(nn.Module):
 
     def get_tta_parameters(self):
         """Lightweight parameters adapted during Online Causal TTA."""
-        params = [self.tta_scale, self.tta_bias] + list(self.gate_proj.parameters())
+        params = (
+            [self.tta_scale, self.tta_bias]
+            + list(self.gate_proj.parameters())
+            + list(self.drift_to_angle.parameters())
+        )
         for m in self.modules():
             if isinstance(m, (nn.LayerNorm, nn.GroupNorm)):
                 params.extend(list(m.parameters()))
@@ -119,20 +110,17 @@ class FSMambaV2(nn.Module):
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         """x: (B, L, C) -> pred_gaze: (B, L, 2), aux: {'drift_hat': (B, L, 2), 'gate': (B, L, D)}"""
-        x_fast = x[:, :, self.fast_idx]
-        x_slow = x[:, :, self.slow_idx]
+        h_fast = self.fast_branch(x)
 
-        h_fast = self.fast_branch(x_fast)
-
-        h_slow = self.slow_in(x_slow)
+        h_slow = self.slow_in(x)
         for blk in self.slow_blocks:
             h_slow = blk(h_slow)
         h_slow = self.slow_norm(h_slow)
 
-        # Explicit residual drift estimate (in angle space)
+        # Normalized slow baseline drift estimate (supervised by syn_drift)
         drift_hat = self.drift_head(h_slow)
 
-        # Saccade velocity magnitude cue for adaptive fast/slow gating
+        # Velocity magnitude cue for saccade-aware fast/slow gating
         if self.vel_slice is not None:
             v0, v1 = self.vel_slice
             vel_mag = torch.norm(x[:, :, v0:v1], dim=-1, keepdim=True)
@@ -142,9 +130,9 @@ class FSMambaV2(nn.Module):
         gate = torch.sigmoid(self.gate_proj(torch.cat([h_fast, h_slow, vel_mag], dim=-1)))
         h_fused = gate * h_fast + (1.0 - gate) * h_slow
 
-        # Explicit physical residual decoupling: subtract slow residual drift from fused gaze
+        # Explicit residual drift subtraction in angle space
         raw_gaze = self.gaze_head(self.out_norm(h_fused))
-        decoupled_gaze = raw_gaze - drift_hat
+        decoupled_gaze = raw_gaze - self.drift_to_angle(drift_hat)
         pred_gaze = decoupled_gaze * self.tta_scale + self.tta_bias
 
         return pred_gaze, {"drift_hat": drift_hat, "gate": gate, "raw_gaze": raw_gaze}

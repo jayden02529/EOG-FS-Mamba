@@ -114,16 +114,10 @@ def compute_loss(
 
     if "drift_hat" in aux:
         drift_hat = aux["drift_hat"]
-        # Enforce low-frequency smoothness on predicted residual drift
+        # Supervise normalized synthetic slow drift + enforce temporal smoothness
+        loss_drift_sup = F.smooth_l1_loss(drift_hat, syn_drift, beta=0.2)
         loss_drift_smooth = torch.mean((drift_hat[:, 1:] - drift_hat[:, :-1]) ** 2)
-        if "raw_gaze" in aux:
-            # FS-Mamba v2: drift_hat is in angle space, regularize magnitude + smoothness
-            loss_drift_mag = torch.mean(drift_hat ** 2) * 0.01
-            loss = loss + lambda_drift * (loss_drift_mag + 5.0 * loss_drift_smooth)
-        else:
-            # FS-Mamba v1: auxiliary drift head supervises normalized synthetic drift
-            loss_drift_sup = F.smooth_l1_loss(drift_hat, syn_drift, beta=0.2)
-            loss = loss + lambda_drift * (loss_drift_sup + 5.0 * loss_drift_smooth)
+        loss = loss + lambda_drift * (loss_drift_sup + 5.0 * loss_drift_smooth)
 
     return loss
 
@@ -411,8 +405,8 @@ def main() -> None:
     parser.add_argument("--model", type=str, default="fs_mamba_v2", choices=["mamba_v0", "fs_mamba_v1", "fs_mamba_v2"])
     parser.add_argument("--tta_mode", type=str, default="full", choices=["none", "stat", "full"])
     parser.add_argument("--geom_norm", action="store_true", help="Normalize gaze targets using known eye-screen distance (Dist_screen)")
-    parser.add_argument("--ema_decay", type=float, default=0.99, help="EMA weight smoothing decay (0 to disable)")
-    parser.add_argument("--num_val", type=int, default=2, help="Number of held-out training subjects for validation (1 or 2)")
+    parser.add_argument("--ema_decay", type=float, default=0.985, help="EMA weight smoothing decay (0 to disable)")
+    parser.add_argument("--num_val", type=int, default=1, help="Number of held-out training subjects for validation (1 or 2)")
     parser.add_argument("--use_head_pose", action="store_true", help="Include Head_Pose features (for Dataset_NonStationary)")
     parser.add_argument("--no_blink_suppress", action="store_true", help="Disable zero-delay soft blink compression (for ablation)")
     parser.add_argument("--rt_ms", type=float, default=250.0, help="Physiological reaction-time transition window (ms)")
