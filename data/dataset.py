@@ -1,8 +1,15 @@
 """Data loading and strictly causal preprocessing for University of Malta EOG datasets.
 
-Supports:
-  - Dataset_Stationary (10 subjects: S1-S10)
-  - Dataset_NonStationary (8 subjects: S1-S8, optional 6DoF Head_Pose fusion)
+Module 1 Upgraded Pipeline (strictly causal, zero future lookahead):
+  1. Bipolar channels: HEOG = E4 - E3, VEOG = E1 - E2.
+  2. Causal 2nd-order Butterworth 15 Hz low-pass + downsampling (256 Hz -> 64 Hz).
+  3. Dual-timescale 2nd-order causal Butterworth high-pass (lfilter_zi steady-state init):
+       - Slow quasi-DC (0.01 Hz): preserves sustained fixation plateaus.
+       - Fast quasi-DC (0.03 Hz): eliminates strong electrode polarization ramp drift (e.g. S5/S9).
+  4. Zero-delay soft blink compression (no 300ms median group delay) + Huber-weighted
+     causal online scale normalization (prevents blink spikes / initial transients from
+     blowing up running variance).
+  5. Causal first-order velocity stream (drift-immune).
 """
 
 from __future__ import annotations
@@ -13,7 +20,7 @@ from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import scipy.io as sio
-from scipy.signal import butter, lfilter
+from scipy.signal import butter, lfilter, lfilter_zi
 import torch
 from torch.utils.data import Dataset
 
@@ -21,7 +28,7 @@ from torch.utils.data import Dataset
 @dataclass
 class SubjectRecord:
     subject_id: str
-    features: np.ndarray        # (N, C) float32
+    features: np.ndarray        # (N, C) float32: [qdc_slow(2), qdc_fast(2), vel(2), (head_pose(6))]
     targets: np.ndarray         # (N, 2) float32, [horizontal_deg, vertical_deg]
     control_signal: np.ndarray  # (N,) int64, 1=saccade1, 2=saccade2, 3=blink
     steady_mask: np.ndarray     # (N,) bool, True when >= rt_ms after any target jump
@@ -38,78 +45,63 @@ def _extract_first_var(mat_dict: dict) -> np.ndarray:
 
 
 def causal_lowpass(x: np.ndarray, fs: float, cutoff_hz: float = 15.0, order: int = 2) -> np.ndarray:
-    """Strictly causal Butterworth low-pass filter (lfilter, no future lookahead)."""
+    """Strictly causal Butterworth low-pass filter with steady-state zi initialization."""
     nyq = 0.5 * fs
     if cutoff_hz >= nyq:
         return x.astype(np.float32, copy=True)
     b, a = butter(order, cutoff_hz / nyq, btype="low")
-    return lfilter(b, a, x, axis=0).astype(np.float32)
-
-
-def causal_median_filter_1d(x: np.ndarray, win_samples: int) -> np.ndarray:
-    """Strictly causal 1D rolling median filter (preserves saccade steps, suppresses blink spikes)."""
-    if win_samples <= 1:
-        return x.astype(np.float32, copy=True)
-    n = len(x)
-    # Pad left with edge value so window [i - win_samples + 1, i] is strictly causal
-    padded = np.pad(x, (win_samples - 1, 0), mode="edge")
-    # Vectorized sliding window view: shape (n, win_samples)
-    strides = (padded.strides[0], padded.strides[0])
-    windows = np.lib.stride_tricks.as_strided(padded, shape=(n, win_samples), strides=strides)
-    return np.median(windows, axis=1).astype(np.float32)
-
-
-def causal_blink_suppress(bipolar: np.ndarray, fs: float, veog_win_s: float = 0.30, heog_win_s: float = 0.10) -> np.ndarray:
-    """Strictly causal impulse suppression for blink spikes (stronger on VEOG, mild on HEOG)."""
-    out = bipolar.copy()
-    win_h = max(1, int(round(heog_win_s * fs)))
-    win_v = max(1, int(round(veog_win_s * fs)))
-    out[:, 0] = causal_median_filter_1d(out[:, 0], win_h)
-    out[:, 1] = causal_median_filter_1d(out[:, 1], win_v)
+    zi = lfilter_zi(b, a)
+    out = np.empty_like(x, dtype=np.float32)
+    for c in range(x.shape[1]):
+        y, _ = lfilter(b, a, x[:, c].astype(np.float64), zi=zi * float(x[0, c]))
+        out[:, c] = y.astype(np.float32)
     return out
 
 
-def causal_ema_detrend(
-    x: np.ndarray,
-    fs: float,
-    tau_mean_s: float = 30.0,
-    clip_spike: Optional[float] = None,
-) -> np.ndarray:
-    """Strictly causal exponential moving average baseline removal."""
-    alpha = 1.0 / max(tau_mean_s * fs, 1.0)
-    n, c = x.shape
-    out = np.empty((n, c), dtype=np.float32)
-    m = x[0].astype(np.float64).copy()
-    for i in range(n):
-        val = x[i].astype(np.float64)
-        diff = val - m
-        if clip_spike is not None:
-            upd = np.clip(diff, -clip_spike, clip_spike)
-            m = m + alpha * upd
-        else:
-            m = (1.0 - alpha) * m + alpha * val
-        out[i] = (val - m).astype(np.float32)
+def causal_highpass_butter(x: np.ndarray, fs: float, cutoff_hz: float = 0.01, order: int = 2) -> np.ndarray:
+    """Strictly causal 2nd-order Butterworth high-pass with lfilter_zi steady-state init.
+
+    Zero steady-state lag on linear ramp drift (solves Ag/AgCl polarization ramps like S5/S9).
+    """
+    nyq = 0.5 * fs
+    b, a = butter(order, cutoff_hz / nyq, btype="high")
+    zi = lfilter_zi(b, a)
+    out = np.empty_like(x, dtype=np.float32)
+    for c in range(x.shape[1]):
+        y, _ = lfilter(b, a, x[:, c].astype(np.float64), zi=zi * float(x[0, c]))
+        out[:, c] = y.astype(np.float32)
     return out
 
 
-def causal_online_scale_norm(
+def soft_blink_compress(x: np.ndarray, limit: float = 6.0) -> np.ndarray:
+    """Zero-group-delay smooth saturation: linear for normal saccades, bounds extreme blink spikes."""
+    return (limit * np.tanh(x / limit)).astype(np.float32)
+
+
+def causal_online_scale_norm_huber(
     x: np.ndarray,
     fs: float,
     tau_std_s: float = 60.0,
     init_std: float = 150.0,
-    clip_spike: float = 800.0,
+    huber_k: float = 2.5,
 ) -> np.ndarray:
-    """Strictly causal blink-masked running RMS/std normalization (Statistical TTA)."""
+    """Strictly causal Huber-weighted running scale normalization.
+
+    Downweights extreme blink spikes and initial filter transients via Huber weight
+    w = min(1, k * sigma / |x|) so running variance cannot explode on outlier bursts.
+    """
     alpha = 1.0 / max(tau_std_s * fs, 1.0)
     n, c = x.shape
     out = np.empty((n, c), dtype=np.float32)
     var = np.full(c, init_std ** 2, dtype=np.float64)
     for i in range(n):
         val = x[i].astype(np.float64)
-        clipped = np.clip(val, -clip_spike, clip_spike)
-        var = (1.0 - alpha) * var + alpha * (clipped * clipped)
         std = np.sqrt(np.maximum(var, 1e-6))
-        out[i] = (val / std).astype(np.float32)
+        abs_val = np.abs(val)
+        # Huber effective residual: linear clamp beyond huber_k * std
+        eff_val = np.where(abs_val <= huber_k * std, val, np.sign(val) * huber_k * std)
+        var = (1.0 - alpha) * var + alpha * (eff_val * eff_val)
+        out[i] = (val / np.sqrt(np.maximum(var, 1e-6))).astype(np.float32)
     return out
 
 
@@ -131,7 +123,8 @@ def load_subject_record(
     raw_fs: float = 256.0,
     downsample: int = 4,
     lowpass_hz: float = 15.0,
-    tau_mean_s: float = 30.0,
+    hp_slow_hz: float = 0.01,
+    hp_fast_hz: float = 0.03,
     use_velocity: bool = True,
     use_head_pose: bool = False,
     online_scale_norm: bool = False,
@@ -145,7 +138,7 @@ def load_subject_record(
     pd_val = float(np.squeeze(_extract_first_var(sio.loadmat(os.path.join(subject_dir, "PD.mat")))))
     dist_val = float(np.squeeze(_extract_first_var(sio.loadmat(os.path.join(subject_dir, "Dist_screen.mat")))))
 
-    # Filter out end-of-recording marker (ControlSignal == 30 at last sample)
+    # Drop end-of-recording marker (ControlSignal == 30 at last sample)
     valid_mask = np.round(cs).astype(np.int64) != 30
     eog = eog[:, valid_mask]
     ga = ga[:, valid_mask]
@@ -157,7 +150,7 @@ def load_subject_record(
     bipolar = np.stack([heog, veog], axis=-1).astype(np.float32)  # (N, 2)
     targets = ga.T.astype(np.float32)                             # (N, 2)
 
-    # Optional causal low-pass filtering before downsampling
+    # Causal 15 Hz low-pass filtering before downsampling
     if lowpass_hz is not None and lowpass_hz > 0:
         bipolar = causal_lowpass(bipolar, fs=raw_fs, cutoff_hz=lowpass_hz, order=2)
 
@@ -168,22 +161,27 @@ def load_subject_record(
         targets = targets[::downsample]
         cs = cs[::downsample]
 
-    # Strictly causal blink spike suppression (rolling median preserves saccade edges)
-    if blink_suppress:
-        bipolar = causal_blink_suppress(bipolar, fs=fs, veog_win_s=0.30, heog_win_s=0.10)
+    # Dual-timescale 2nd-order causal Butterworth high-pass (zero ramp lag, no median group delay)
+    qdc_slow = causal_highpass_butter(bipolar, fs=fs, cutoff_hz=hp_slow_hz, order=2)
+    qdc_fast = causal_highpass_butter(bipolar, fs=fs, cutoff_hz=hp_fast_hz, order=2)
 
-    # Causal quasi-DC baseline removal (preserves sustained fixation plateaus)
-    qdc = causal_ema_detrend(bipolar, fs=fs, tau_mean_s=tau_mean_s, clip_spike=1200.0)
     if online_scale_norm:
-        qdc_norm = causal_online_scale_norm(qdc, fs=fs, tau_std_s=60.0, init_std=150.0, clip_spike=800.0)
+        qdc_slow_norm = causal_online_scale_norm_huber(qdc_slow, fs=fs, tau_std_s=60.0, init_std=150.0, huber_k=2.5)
+        qdc_fast_norm = causal_online_scale_norm_huber(qdc_fast, fs=fs, tau_std_s=60.0, init_std=150.0, huber_k=2.5)
     else:
-        qdc_norm = qdc / 150.0
+        qdc_slow_norm = qdc_slow / 150.0
+        qdc_fast_norm = qdc_fast / 150.0
 
-    feat_list = [qdc_norm]
+    # Zero-delay smooth blink amplitude compression (preserves normal saccades & phase)
+    if blink_suppress:
+        qdc_slow_norm = soft_blink_compress(qdc_slow_norm, limit=6.0)
+        qdc_fast_norm = soft_blink_compress(qdc_fast_norm, limit=6.0)
+
+    feat_list = [qdc_slow_norm, qdc_fast_norm]
 
     if use_velocity:
-        vel = np.zeros_like(qdc_norm)
-        vel[1:] = (qdc_norm[1:] - qdc_norm[:-1]) * (fs / 10.0)
+        vel = np.zeros_like(qdc_fast_norm)
+        vel[1:] = (qdc_fast_norm[1:] - qdc_fast_norm[:-1]) * (fs / 10.0)
         vel = np.clip(vel, -10.0, 10.0)
         feat_list.append(vel)
 
@@ -217,7 +215,8 @@ def load_all_subjects(
     data_root: str,
     downsample: int = 4,
     lowpass_hz: float = 15.0,
-    tau_mean_s: float = 30.0,
+    hp_slow_hz: float = 0.01,
+    hp_fast_hz: float = 0.03,
     use_velocity: bool = True,
     use_head_pose: bool = False,
     online_scale_norm: bool = False,
@@ -239,7 +238,8 @@ def load_all_subjects(
             subject_id=sid,
             downsample=downsample,
             lowpass_hz=lowpass_hz,
-            tau_mean_s=tau_mean_s,
+            hp_slow_hz=hp_slow_hz,
+            hp_fast_hz=hp_fast_hz,
             use_velocity=use_velocity,
             use_head_pose=use_head_pose,
             online_scale_norm=online_scale_norm,
@@ -278,26 +278,33 @@ class EOGWindowDataset(Dataset):
         return len(self.samples)
 
     def _apply_augmentation(self, x: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """Inject synthetic slow baseline drift & small-angle electrode crosstalk rotation."""
+        """Inject synthetic slow baseline drift & small-angle electrode crosstalk rotation.
+
+        Channel layout for EOG: [qdc_slow(0:2), qdc_fast(2:4), vel(4:6)].
+        """
         L, C = x.shape
         x_aug = x.copy()
         t = np.linspace(0.0, 1.0, L, dtype=np.float32)[:, None]
 
-        # 1. Small-angle electrode crosstalk rotation
+        # 1. Small-angle electrode crosstalk rotation across all EOG H/V pairs
         theta = np.deg2rad(np.random.uniform(-self.rot_deg, self.rot_deg))
         c_t, s_t = np.cos(theta), np.sin(theta)
         rot = np.array([[c_t, -s_t], [s_t, c_t]], dtype=np.float32)
-        x_aug[:, :2] = x_aug[:, :2] @ rot.T
+        x_aug[:, 0:2] = x_aug[:, 0:2] @ rot.T
         if C >= 4:
             x_aug[:, 2:4] = x_aug[:, 2:4] @ rot.T
+        if C >= 6:
+            x_aug[:, 4:6] = x_aug[:, 4:6] @ rot.T
 
-        # 2. Synthetic slow baseline drift on quasi-DC channels
+        # 2. Synthetic slow baseline drift (stronger on 0.01 Hz slow stream, attenuated on 0.03 Hz fast stream)
         offset = np.random.normal(0.0, self.drift_std, size=(1, 2)).astype(np.float32)
         slope = np.random.normal(0.0, self.drift_std, size=(1, 2)).astype(np.float32)
         amp = np.random.normal(0.0, self.drift_std * 0.5, size=(1, 2)).astype(np.float32)
         phase = np.random.uniform(0.0, 2.0 * np.pi, size=(1, 2)).astype(np.float32)
         syn_drift = offset + slope * t + amp * np.sin(np.pi * t + phase)
-        x_aug[:, :2] = x_aug[:, :2] + syn_drift
+        x_aug[:, 0:2] = x_aug[:, 0:2] + syn_drift
+        if C >= 4:
+            x_aug[:, 2:4] = x_aug[:, 2:4] + 0.35 * syn_drift
 
         return x_aug, syn_drift
 

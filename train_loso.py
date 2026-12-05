@@ -216,14 +216,22 @@ def predict_stream_online_tta(
             t_lin = torch.linspace(0.0, 1.0, L, device=device).view(1, L, 1)
             pert = torch.randn(1, 1, 2, device=device) * 0.15 + torch.randn(1, 1, 2, device=device) * 0.15 * t_lin
             x_pert = x_chunk.clone()
-            x_pert[:, :, :2] = x_pert[:, :, :2] + pert
+            x_pert[:, :, 0:2] = x_pert[:, :, 0:2] + pert
+            if x_chunk.shape[-1] >= 4:
+                x_pert[:, :, 2:4] = x_pert[:, :, 2:4] + 0.35 * pert
 
             p_orig, aux_orig = adapted(x_chunk)
             p_pert, _ = adapted(x_pert)
 
             loss_cons = F.smooth_l1_loss(p_pert, p_orig.detach(), beta=0.5)
 
-            vel_mag = torch.norm(x_chunk[:, :, 2:4], dim=-1) if x_chunk.shape[-1] >= 4 else torch.zeros_like(p_orig[:, :, 0])
+            # Velocity channels are [4:6] in the 6-channel dual-scale EOG layout
+            if x_chunk.shape[-1] >= 6:
+                vel_mag = torch.norm(x_chunk[:, :, 4:6], dim=-1)
+            elif x_chunk.shape[-1] >= 4:
+                vel_mag = torch.norm(x_chunk[:, :, 2:4], dim=-1)
+            else:
+                vel_mag = torch.zeros_like(p_orig[:, :, 0])
             fix_mask = (vel_mag[:, 1:] < 0.8).float().unsqueeze(-1)
             loss_smooth = torch.mean(fix_mask * ((p_orig[:, 1:] - p_orig[:, :-1]) ** 2))
 
