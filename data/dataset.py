@@ -83,12 +83,13 @@ def causal_online_scale_norm_huber(
     init_std: float = 150.0,
     init_weight_s: float = 2.0,
     huber_k: float = 2.5,
+    *,
+    variable_step: bool = True,
 ) -> np.ndarray:
-    """Strictly causal Variable-Step Cold-Start Huber-weighted running scale normalization.
+    """Normalize by a causal Huber-weighted running scale.
 
-    Step size alpha_t = max(1 / (t + t0), 1 / (tau_std_s * fs)):
-      - Fast lock-in during first 5-10 seconds of an unseen subject (eliminates cold-start bias).
-      - Smooth transition to steady 60s Huber-weighted tracking afterwards.
+    Both schedules use the same initial scale and steady step size. The variable
+    schedule uses a larger step during cold start.
     """
     alpha_min = 1.0 / max(tau_std_s * fs, 1.0)
     t0 = max(1.0, init_weight_s * fs)
@@ -96,7 +97,7 @@ def causal_online_scale_norm_huber(
     out = np.empty((n, c), dtype=np.float32)
     var = np.full(c, init_std ** 2, dtype=np.float64)
     for i in range(n):
-        alpha = max(1.0 / (i + t0), alpha_min)
+        alpha = max(1.0 / (i + t0), alpha_min) if variable_step else alpha_min
         val = x[i].astype(np.float64)
         std = np.sqrt(np.maximum(var, 1e-6))
         abs_val = np.abs(val)
@@ -131,8 +132,20 @@ def load_subject_record(
     online_scale_norm: bool = False,
     blink_suppress: bool = True,
     rt_ms: float = 250.0,
+    *,
+    scale_mode: Optional[str] = None,
 ) -> SubjectRecord:
-    """Load and causally preprocess one subject folder from University of Malta EOG dataset."""
+    """Load and causally preprocess a University of Malta EOG subject.
+
+    An explicit scale_mode overrides online_scale_norm. The modes are fixed
+    division by 150, fixed-step Huber EMA (fixed_ema), and variable-step Huber EMA
+    (adaptive).
+    """
+    if scale_mode is None:
+        scale_mode = "adaptive" if online_scale_norm else "fixed"
+    elif scale_mode not in ("fixed", "fixed_ema", "adaptive"):
+        raise ValueError(f"Unknown scale_mode {scale_mode!r}; expected fixed, fixed_ema, or adaptive.")
+
     eog = _extract_first_var(sio.loadmat(os.path.join(subject_dir, "EOG.mat")))            # (4, N)
     ga = _extract_first_var(sio.loadmat(os.path.join(subject_dir, "Target_GA_stream.mat")))  # (2, N)
     cs = _extract_first_var(sio.loadmat(os.path.join(subject_dir, "ControlSignal.mat"))).squeeze()  # (N,)
@@ -161,12 +174,13 @@ def load_subject_record(
     qdc_slow = causal_highpass_butter(bipolar, fs=fs, cutoff_hz=hp_slow_hz, order=2)
     qdc_fast = causal_highpass_butter(bipolar, fs=fs, cutoff_hz=hp_fast_hz, order=2)
 
-    if online_scale_norm:
-        qdc_slow_norm = causal_online_scale_norm_huber(qdc_slow, fs=fs, tau_std_s=60.0, init_std=150.0, init_weight_s=2.0, huber_k=2.5)
-        qdc_fast_norm = causal_online_scale_norm_huber(qdc_fast, fs=fs, tau_std_s=60.0, init_std=150.0, init_weight_s=2.0, huber_k=2.5)
-    else:
+    if scale_mode == "fixed":
         qdc_slow_norm = qdc_slow / 150.0
         qdc_fast_norm = qdc_fast / 150.0
+    else:
+        variable_step = scale_mode == "adaptive"
+        qdc_slow_norm = causal_online_scale_norm_huber(qdc_slow, fs=fs, variable_step=variable_step)
+        qdc_fast_norm = causal_online_scale_norm_huber(qdc_fast, fs=fs, variable_step=variable_step)
 
     if blink_suppress:
         qdc_slow_norm = soft_blink_compress(qdc_slow_norm, limit=6.0)
@@ -217,6 +231,8 @@ def load_all_subjects(
     online_scale_norm: bool = False,
     blink_suppress: bool = True,
     rt_ms: float = 250.0,
+    *,
+    scale_mode: Optional[str] = None,
 ) -> Dict[str, SubjectRecord]:
     """Load all subject folders (S1, S2, ...) sorted numerically."""
     subj_dirs = sorted(
@@ -240,6 +256,7 @@ def load_all_subjects(
             online_scale_norm=online_scale_norm,
             blink_suppress=blink_suppress,
             rt_ms=rt_ms,
+            scale_mode=scale_mode,
         )
     return records
 

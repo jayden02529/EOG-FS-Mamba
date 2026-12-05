@@ -37,9 +37,12 @@ class FSMambaV2(nn.Module):
         expand: int = 2,
         dropout: float = 0.25,
         force_pytorch: bool = False,
+        *,
+        drift_subtraction: bool = True,
     ):
         super().__init__()
         self.in_channels = in_channels
+        self.drift_subtraction = drift_subtraction
 
         # Velocity slice in standard 6-channel EOG layout: [qdc_slow(0:2), qdc_fast(2:4), vel(4:6)]
         if in_channels >= 6:
@@ -98,11 +101,9 @@ class FSMambaV2(nn.Module):
 
     def get_tta_parameters(self):
         """Lightweight parameters adapted during Online Causal TTA (freeze scale to prevent collapse)."""
-        params = (
-            [self.tta_bias]
-            + list(self.gate_proj.parameters())
-            + list(self.drift_to_angle.parameters())
-        )
+        params = [self.tta_bias] + list(self.gate_proj.parameters())
+        if self.drift_subtraction:
+            params.extend(self.drift_to_angle.parameters())
         for m in self.modules():
             if isinstance(m, (nn.LayerNorm, nn.GroupNorm)):
                 params.extend(list(m.parameters()))
@@ -133,7 +134,9 @@ class FSMambaV2(nn.Module):
         # Explicit residual drift subtraction in angle space
         feat = self.out_norm(h_fused)
         raw_gaze = self.gaze_head(feat)
-        decoupled_gaze = raw_gaze - self.drift_to_angle(drift_hat)
+        decoupled_gaze = raw_gaze
+        if self.drift_subtraction:
+            decoupled_gaze = raw_gaze - self.drift_to_angle(drift_hat)
         pred_gaze = decoupled_gaze * self.tta_scale + self.tta_bias
 
         return pred_gaze, {"drift_hat": drift_hat, "gate": gate, "raw_gaze": raw_gaze, "feat": feat}

@@ -19,6 +19,26 @@ import torch.nn.functional as F
 from models.mamba_v0 import CausalMambaBlock
 
 
+class FramewiseGroupNorm(nn.GroupNorm):
+    """Normalize groups of channels independently at each time step."""
+
+    def __init__(self, num_channels: int):
+        # Keep at least two channels per group wherever the width permits it.
+        num_groups = min(8, max(1, num_channels // 2))
+        while num_channels % num_groups:
+            num_groups -= 1
+        super().__init__(num_groups=num_groups, num_channels=num_channels)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.num_channels == 1:
+            # A single channel has no within-frame group variance.
+            return x * self.weight.view(1, 1, 1) + self.bias.view(1, 1, 1)
+        batch_size, channels, length = x.shape
+        frames = x.transpose(1, 2).reshape(batch_size * length, channels, 1)
+        normalized = super().forward(frames)
+        return normalized.reshape(batch_size, length, channels).transpose(1, 2)
+
+
 class CausalConv1dBlock(nn.Module):
     """Strictly causal dilated 1D convolution block (left padding only)."""
 
@@ -26,7 +46,7 @@ class CausalConv1dBlock(nn.Module):
         super().__init__()
         self.pad = (kernel_size - 1) * dilation
         self.conv = nn.Conv1d(in_ch, out_ch, kernel_size=kernel_size, dilation=dilation)
-        self.norm = nn.GroupNorm(num_groups=min(8, out_ch), num_channels=out_ch)
+        self.norm = FramewiseGroupNorm(out_ch)
         self.dropout = nn.Dropout(dropout)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -48,7 +68,7 @@ class MultiScaleFastTCN(nn.Module):
         self.b3 = CausalConv1dBlock(in_ch, branch_ch, kernel_size=5, dilation=4, dropout=dropout)
         self.fuse = nn.Sequential(
             nn.Conv1d(branch_ch * 3, d_model, kernel_size=1),
-            nn.GroupNorm(num_groups=min(8, d_model), num_channels=d_model),
+            FramewiseGroupNorm(d_model),
             nn.SiLU(),
         )
 
