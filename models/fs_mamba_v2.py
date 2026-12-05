@@ -97,9 +97,9 @@ class FSMambaV2(nn.Module):
         return "official_mamba_ssm" if self.slow_blocks[0].use_official else "pure_pytorch_mamba"
 
     def get_tta_parameters(self):
-        """Lightweight parameters adapted during Online Causal TTA."""
+        """Lightweight parameters adapted during Online Causal TTA (freeze scale to prevent collapse)."""
         params = (
-            [self.tta_scale, self.tta_bias]
+            [self.tta_bias]
             + list(self.gate_proj.parameters())
             + list(self.drift_to_angle.parameters())
         )
@@ -109,7 +109,7 @@ class FSMambaV2(nn.Module):
         return params
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
-        """x: (B, L, C) -> pred_gaze: (B, L, 2), aux: {'drift_hat': (B, L, 2), 'gate': (B, L, D)}"""
+        """x: (B, L, C) -> pred_gaze: (B, L, 2), aux: {'drift_hat', 'gate', 'raw_gaze', 'feat'}"""
         h_fast = self.fast_branch(x)
 
         h_slow = self.slow_in(x)
@@ -131,8 +131,9 @@ class FSMambaV2(nn.Module):
         h_fused = gate * h_fast + (1.0 - gate) * h_slow
 
         # Explicit residual drift subtraction in angle space
-        raw_gaze = self.gaze_head(self.out_norm(h_fused))
+        feat = self.out_norm(h_fused)
+        raw_gaze = self.gaze_head(feat)
         decoupled_gaze = raw_gaze - self.drift_to_angle(drift_hat)
         pred_gaze = decoupled_gaze * self.tta_scale + self.tta_bias
 
-        return pred_gaze, {"drift_hat": drift_hat, "gate": gate, "raw_gaze": raw_gaze}
+        return pred_gaze, {"drift_hat": drift_hat, "gate": gate, "raw_gaze": raw_gaze, "feat": feat}

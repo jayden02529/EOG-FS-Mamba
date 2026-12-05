@@ -121,15 +121,15 @@ class FSMambaV1(nn.Module):
         return "official_mamba_ssm" if self.slow_blocks[0].use_official else "pure_pytorch_mamba"
 
     def get_tta_parameters(self):
-        """Parameters updated during Online Causal TTA: Norms + gate_proj + affine adapter."""
-        params = [self.tta_scale, self.tta_bias] + list(self.gate_proj.parameters())
+        """Parameters updated during Online Causal TTA (Norms + gate_proj + bias; freeze scale)."""
+        params = [self.tta_bias] + list(self.gate_proj.parameters())
         for m in self.modules():
             if isinstance(m, (nn.LayerNorm, nn.GroupNorm)):
                 params.extend(list(m.parameters()))
         return params
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
-        """x: (B, L, C) -> pred_gaze: (B, L, 2), aux: {'drift_hat': (B, L, 2), 'gate': (B, L, D)}"""
+        """x: (B, L, C) -> pred_gaze: (B, L, 2), aux: {'drift_hat', 'gate', 'feat'}"""
         h_fast = self.fast_branch(x)
 
         h_slow = self.slow_in(x)
@@ -142,7 +142,8 @@ class FSMambaV1(nn.Module):
         gate = torch.sigmoid(self.gate_proj(torch.cat([h_fast, h_slow], dim=-1)))
         h_fused = gate * h_fast + (1.0 - gate) * h_slow
 
-        raw_gaze = self.gaze_head(self.out_norm(h_fused))
+        feat = self.out_norm(h_fused)
+        raw_gaze = self.gaze_head(feat)
         pred_gaze = raw_gaze * self.tta_scale + self.tta_bias
 
-        return pred_gaze, {"drift_hat": drift_hat, "gate": gate}
+        return pred_gaze, {"drift_hat": drift_hat, "gate": gate, "feat": feat}

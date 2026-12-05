@@ -1,9 +1,13 @@
-"""Leave-One-Subject-Out (LOSO) training and Online Causal TTA evaluation for EOG gaze estimation.
+"""Leave-One-Subject-Out (LOSO) training and Regression-Oriented Causal Online TTA.
 
-Example usage:
-  # Module 2 ablation: FS-Mamba v2 + viewing-distance geometry norm + EMA + Online TTA
-  python -u train_loso.py --data_root /content/data/Dataset_Stationary \
-      --model fs_mamba_v2 --geom_norm --tta_mode full --save_dir /content/results_m2
+Module 3 Upgrades:
+  1. Source-Free Feature Moment Caching (mean & std of steady-state latent features on source).
+  2. Regression-Oriented Strictly Causal Online TTA (4s micro-chunks, Predict-First Adapt-After):
+       - Causal Feature Moment Alignment (aligns low-velocity test stream latent moments to source).
+       - Drift Perturbation Consistency + Fixation Local Smoothness.
+       - CoTTA-style Source Weight Anchor & EMA Pullback (prevents 800s catastrophic forgetting).
+  3. 0-800s Quarter-Segment Long-Term Stability Metrics (seg1..seg4 Steady 2D RMSE).
+  4. Toggleable Physics-Aware Perturbation Masks (`--no_mask_aug` for ablation).
 """
 
 from __future__ import annotations
@@ -12,7 +16,7 @@ import argparse
 import copy
 import os
 import time
-from typing import Dict, List, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -27,7 +31,7 @@ from models.fs_mamba_v2 import FSMambaV2
 from models.mamba_v0 import MambaV0
 
 
-REF_DIST_M = 0.60  # Canonical reference eye-to-screen distance (60 cm)
+REF_DIST_M = 0.60
 
 
 def set_seed(seed: int = 42) -> None:
@@ -38,13 +42,11 @@ def set_seed(seed: int = 42) -> None:
 
 
 def to_canonical_angle(deg: np.ndarray, dist_m: float, ref_dist_m: float = REF_DIST_M) -> np.ndarray:
-    """Map gaze angle (deg) at subject's eye-screen distance `dist_m` to canonical `ref_dist_m`."""
     rad = np.deg2rad(np.clip(deg, -80.0, 80.0))
     return np.rad2deg(np.arctan(np.tan(rad) * (dist_m / ref_dist_m))).astype(np.float32)
 
 
 def from_canonical_angle(deg: np.ndarray, dist_m: float, ref_dist_m: float = REF_DIST_M) -> np.ndarray:
-    """Inverse map canonical angle (deg) at `ref_dist_m` back to subject's real `dist_m`."""
     rad = np.deg2rad(np.clip(deg, -80.0, 80.0))
     return np.rad2deg(np.arctan(np.tan(rad) * (ref_dist_m / dist_m))).astype(np.float32)
 
@@ -82,7 +84,6 @@ def build_model(args: argparse.Namespace, in_channels: int) -> nn.Module:
 
 @torch.no_grad()
 def update_ema(ema_model: nn.Module, model: nn.Module, decay: float) -> None:
-    """Exponential moving average weight update for stable cross-subject generalization."""
     for p_ema, p in zip(ema_model.parameters(), model.parameters()):
         p_ema.data.mul_(decay).add_(p.data, alpha=1.0 - decay)
     for b_ema, b in zip(ema_model.buffers(), model.buffers()):
@@ -100,7 +101,7 @@ def compute_loss(
     transition_weight: float = 0.15,
 ) -> torch.Tensor:
     """Physics-consistent multi-objective loss with reaction-time transition downweighting."""
-    w = steady_mask + (1.0 - steady_mask) * transition_weight  # (B, L)
+    w = steady_mask + (1.0 - steady_mask) * transition_weight
     per_elem_gaze = F.smooth_l1_loss(pred, target, beta=1.0, reduction="none").mean(dim=-1)
     loss_gaze = (per_elem_gaze * w).sum() / (w.sum() + 1e-6)
 
@@ -114,7 +115,6 @@ def compute_loss(
 
     if "drift_hat" in aux:
         drift_hat = aux["drift_hat"]
-        # Supervise normalized synthetic slow drift + enforce temporal smoothness
         loss_drift_sup = F.smooth_l1_loss(drift_hat, syn_drift, beta=0.2)
         loss_drift_smooth = torch.mean((drift_hat[:, 1:] - drift_hat[:, :-1]) ** 2)
         loss = loss + lambda_drift * (loss_drift_sup + 5.0 * loss_drift_smooth)
@@ -134,7 +134,7 @@ def compute_metrics(
     cs: np.ndarray,
     steady_mask: np.ndarray,
 ) -> Dict[str, float]:
-    """Compute Horizontal, Vertical, and 2D MAE/RMSE/CC/R² across All, Non-blink, and Steady."""
+    """Compute H/V/2D MAE/RMSE/CC/R² across All/Non-blink/Steady + 4 chronological segments."""
     out: Dict[str, float] = {}
     masks = {
         "all": np.ones(len(cs), dtype=bool),
@@ -156,22 +156,75 @@ def compute_metrics(
         h_cc = float(np.corrcoef(p[:, 0], t[:, 0])[0, 1]) if np.std(p[:, 0]) > 1e-6 else 0.0
         v_cc = float(np.corrcoef(p[:, 1], t[:, 1])[0, 1]) if np.std(p[:, 1]) > 1e-6 else 0.0
 
-        h_r2 = _r2_score(p[:, 0:1], t[:, 0:1])
-        v_r2 = _r2_score(p[:, 1:2], t[:, 1:2])
-        r2_2d = _r2_score(p, t)
-
         out[f"{tag}_h_mae"] = h_mae
         out[f"{tag}_h_rmse"] = h_rmse
         out[f"{tag}_h_cc"] = h_cc
-        out[f"{tag}_h_r2"] = h_r2
+        out[f"{tag}_h_r2"] = _r2_score(p[:, 0:1], t[:, 0:1])
         out[f"{tag}_v_mae"] = v_mae
         out[f"{tag}_v_rmse"] = v_rmse
         out[f"{tag}_v_cc"] = v_cc
-        out[f"{tag}_v_r2"] = v_r2
+        out[f"{tag}_v_r2"] = _r2_score(p[:, 1:2], t[:, 1:2])
         out[f"{tag}_2d_mae"] = euc_mae
         out[f"{tag}_2d_rmse"] = euc_rmse
-        out[f"{tag}_2d_r2"] = r2_2d
+        out[f"{tag}_2d_r2"] = _r2_score(p, t)
+
+    # 4 chronological quarters (0-200s, 200-400s, 400-600s, 600-800s) for long-term stability
+    n = len(cs)
+    q = n // 4
+    steady_all = np.isin(cs, [1, 2]) & steady_mask
+    for s_idx in range(4):
+        a = s_idx * q
+        b = n if s_idx == 3 else (s_idx + 1) * q
+        sm = steady_all[a:b]
+        if np.any(sm):
+            err_s = pred[a:b][sm] - target[a:b][sm]
+            out[f"seg{s_idx + 1}_2d_rmse"] = float(np.sqrt(np.mean(err_s[:, 0] ** 2 + err_s[:, 1] ** 2)))
+        else:
+            out[f"seg{s_idx + 1}_2d_rmse"] = float("nan")
     return out
+
+
+@torch.no_grad()
+def collect_source_feature_stats(
+    model: nn.Module,
+    train_records: List[SubjectRecord],
+    device: torch.device,
+    chunk_sec: float = 8.0,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Cache lightweight source-domain steady-state latent feature mean & std (Source-Free TTA prior)."""
+    model.eval()
+    sum_f = None
+    sum_f2 = None
+    count = 0
+
+    for rec in train_records:
+        x_full = torch.from_numpy(rec.features).unsqueeze(0).to(device)
+        steady_nb = np.isin(rec.control_signal, [1, 2]) & rec.steady_mask
+        chunk_len = int(round(chunk_sec * rec.fs))
+        n = x_full.shape[1]
+        for start in range(0, n, chunk_len):
+            end = min(n, start + chunk_len)
+            _, aux = model(x_full[:, start:end])
+            if "feat" not in aux:
+                continue
+            feat = aux["feat"].squeeze(0)  # (L, D)
+            m = torch.from_numpy(steady_nb[start:end]).to(device)
+            if m.sum() == 0:
+                continue
+            f_sel = feat[m].double()
+            if sum_f is None:
+                sum_f = f_sel.sum(dim=0)
+                sum_f2 = (f_sel ** 2).sum(dim=0)
+            else:
+                sum_f = sum_f + f_sel.sum(dim=0)
+                sum_f2 = sum_f2 + (f_sel ** 2).sum(dim=0)
+            count += int(f_sel.shape[0])
+
+    if sum_f is None or count == 0:
+        raise RuntimeError("Failed to collect source feature statistics.")
+    mean = (sum_f / count).float()
+    var = torch.clamp((sum_f2 / count) - (sum_f / count) ** 2, min=1e-5).float()
+    return mean.detach(), torch.sqrt(var).detach()
 
 
 @torch.no_grad()
@@ -211,14 +264,25 @@ def predict_stream_online_tta(
     rec: SubjectRecord,
     device: torch.device,
     tta_mode: str = "full",
-    chunk_sec: float = 8.0,
+    source_stats: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
+    chunk_sec: float = 4.0,
     overlap_sec: float = 4.0,
     tta_lr: float = 5e-4,
     tta_steps: int = 1,
     anchor_weight: float = 0.05,
+    pullback_alpha: float = 0.02,
     geom_norm: bool = False,
 ) -> Tuple[np.ndarray, float]:
-    """Strictly causal Online Test-Time Adaptation (Source-Free, Zero Test Labels)."""
+    """Regression-Oriented Strictly Causal Online TTA (Source-Free, Zero Test Labels).
+
+    At each 4s streaming micro-chunk:
+      1. Predicts current chunk FIRST using current adapted weights (strict causality).
+      2. Updates lightweight Norm/Gate/Drift-proj/Bias parameters using:
+           - Causal Feature Moment Alignment (test running mean/std -> cached source stats)
+           - Slow Drift Perturbation Consistency
+           - Fixation Smoothness + Drift Smoothness
+           - CoTTA-style Source Weight Anchor & gentle EMA pullback (anti-forgetting)
+    """
     if tta_mode in ("none", "stat"):
         return predict_stream_zeroshot(
             model, rec, device, chunk_sec=chunk_sec, overlap_sec=overlap_sec, geom_norm=geom_norm
@@ -236,6 +300,10 @@ def predict_stream_online_tta(
     source_anchor = [p.detach().clone() for p in tta_params]
     optimizer = torch.optim.Adam(tta_params, lr=tta_lr)
 
+    src_mean, src_std = source_stats if source_stats is not None else (None, None)
+    run_mean: Optional[torch.Tensor] = src_mean.clone() if src_mean is not None else None
+    run_var: Optional[torch.Tensor] = (src_std ** 2).clone() if src_std is not None else None
+
     x_full = torch.from_numpy(rec.features).unsqueeze(0).to(device)
     chunk_len = int(round(chunk_sec * rec.fs))
     overlap_len = int(round(overlap_sec * rec.fs))
@@ -243,7 +311,7 @@ def predict_stream_online_tta(
     preds = []
 
     t0 = time.perf_counter()
-    for start in range(0, n, chunk_len):
+    for step_idx, start in enumerate(range(0, n, chunk_len)):
         end = min(n, start + chunk_len)
         ctx_start = max(0, start - overlap_len)
         x_ctx = x_full[:, ctx_start:end]
@@ -253,10 +321,22 @@ def predict_stream_online_tta(
             p_ctx, _ = adapted(x_ctx)
             preds.append(p_ctx[:, start - ctx_start :].squeeze(0).cpu().numpy())
 
-        # 2. Unsupervised Online TTA update for future chunks
+        # 2. Unsupervised Causal Online TTA update for future chunks
         x_chunk = x_full[:, start:end]
         if x_chunk.shape[1] < 16:
             continue
+
+        # Velocity-based low-artifact mask (excludes extreme blink/saccade spikes from moment stats)
+        if x_chunk.shape[-1] >= 6:
+            vel_mag = torch.norm(x_chunk[:, :, 4:6], dim=-1)  # (1, L)
+        elif x_chunk.shape[-1] >= 4:
+            vel_mag = torch.norm(x_chunk[:, :, 2:4], dim=-1)
+        else:
+            vel_mag = torch.zeros(1, x_chunk.shape[1], device=device)
+
+        calm_mask = vel_mag[0] < 1.2
+        if calm_mask.sum() < 8:
+            calm_mask = torch.ones_like(calm_mask, dtype=torch.bool)
 
         for _ in range(tta_steps):
             optimizer.zero_grad()
@@ -272,20 +352,31 @@ def predict_stream_online_tta(
             p_orig, aux_orig = adapted(x_chunk)
             p_pert, _ = adapted(x_pert)
 
+            # (a) Drift perturbation consistency
             loss_cons = F.smooth_l1_loss(p_pert, p_orig.detach(), beta=0.5)
 
-            if x_chunk.shape[-1] >= 6:
-                vel_mag = torch.norm(x_chunk[:, :, 4:6], dim=-1)
-            elif x_chunk.shape[-1] >= 4:
-                vel_mag = torch.norm(x_chunk[:, :, 2:4], dim=-1)
-            else:
-                vel_mag = torch.zeros_like(p_orig[:, :, 0])
+            # (b) Source-Free Causal Feature Moment Alignment (no scale collapse!)
+            loss_moment = torch.tensor(0.0, device=device)
+            if src_mean is not None and "feat" in aux_orig:
+                feat_calm = aux_orig["feat"][0][calm_mask]  # (M, D)
+                cur_mean = feat_calm.mean(dim=0)
+                cur_var = feat_calm.var(dim=0, unbiased=False) + 1e-5
+                # Causal EMA blend with past running moments (variable step for fast cold-start)
+                mom_alpha = max(1.0 / (step_idx + 2.0), 0.15)
+                est_mean = (1.0 - mom_alpha) * run_mean.detach() + mom_alpha * cur_mean
+                est_var = (1.0 - mom_alpha) * run_var.detach() + mom_alpha * cur_var
+                loss_moment = F.smooth_l1_loss(est_mean, src_mean, beta=0.2) + F.smooth_l1_loss(
+                    torch.sqrt(est_var), src_std, beta=0.2
+                )
+
+            # (c) Fixation local smoothness
             fix_mask = (vel_mag[:, 1:] < 0.8).float().unsqueeze(-1)
             loss_smooth = torch.mean(fix_mask * ((p_orig[:, 1:] - p_orig[:, :-1]) ** 2))
 
+            # (d) Anti-forgetting anchor toward source weights
             loss_anchor = sum(torch.mean((p - p0) ** 2) for p, p0 in zip(tta_params, source_anchor))
 
-            loss_tta = loss_cons + 0.1 * loss_smooth + anchor_weight * loss_anchor
+            loss_tta = 0.5 * loss_moment + 0.5 * loss_cons + 0.05 * loss_smooth + anchor_weight * loss_anchor
             if "drift_hat" in aux_orig:
                 dh = aux_orig["drift_hat"]
                 loss_tta = loss_tta + 0.1 * torch.mean((dh[:, 1:] - dh[:, :-1]) ** 2)
@@ -293,6 +384,16 @@ def predict_stream_online_tta(
             loss_tta.backward()
             torch.nn.utils.clip_grad_norm_(tta_params, max_norm=1.0)
             optimizer.step()
+
+            # Update causal running moments & CoTTA-style gentle pullback toward source anchor
+            with torch.no_grad():
+                if src_mean is not None and "feat" in aux_orig:
+                    mom_alpha = max(1.0 / (step_idx + 2.0), 0.15)
+                    run_mean = (1.0 - mom_alpha) * run_mean + mom_alpha * cur_mean.detach()
+                    run_var = (1.0 - mom_alpha) * run_var + mom_alpha * cur_var.detach()
+                if pullback_alpha > 0.0:
+                    for p, p0 in zip(tta_params, source_anchor):
+                        p.data.mul_(1.0 - pullback_alpha).add_(p0.data, alpha=pullback_alpha)
 
     elapsed = time.perf_counter() - t0
     ms_per_frame = (elapsed / n) * 1000.0
@@ -303,7 +404,6 @@ def predict_stream_online_tta(
 
 
 def _with_canonical_targets(records: List[SubjectRecord]) -> List[SubjectRecord]:
-    """Create shallow copies with targets mapped to canonical REF_DIST_M for geometry-normalized training."""
     out = []
     for r in records:
         out.append(
@@ -338,6 +438,7 @@ def train_one_fold(
         win_sec=args.win_sec,
         stride_sec=args.stride_sec,
         augment=True,
+        mask_aug=not args.no_mask_aug,
     )
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=False)
 
@@ -369,7 +470,6 @@ def train_one_fold(
             total_loss += loss.item() * len(xb)
         scheduler.step()
 
-        # Evaluate EMA model (or raw model) across held-out training validation subject(s)
         eval_model = ema_model if use_ema else model
         val_ms = []
         for vr in val_records:
@@ -400,13 +500,14 @@ def train_one_fold(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="EOG Continuous Gaze Estimation - LOSO & Online Causal TTA")
+    parser = argparse.ArgumentParser(description="EOG Continuous Gaze Estimation - LOSO & Causal Online TTA")
     parser.add_argument("--data_root", type=str, required=True, help="Path to Dataset_Stationary or Dataset_NonStationary")
     parser.add_argument("--model", type=str, default="fs_mamba_v2", choices=["mamba_v0", "fs_mamba_v1", "fs_mamba_v2"])
     parser.add_argument("--tta_mode", type=str, default="full", choices=["none", "stat", "full"])
-    parser.add_argument("--geom_norm", action="store_true", help="Normalize gaze targets using known eye-screen distance (Dist_screen)")
+    parser.add_argument("--geom_norm", action="store_true", help="Normalize gaze targets using Dist_screen")
+    parser.add_argument("--no_mask_aug", action="store_true", help="Disable physics-aware perturbation masks during training (for ablation)")
     parser.add_argument("--ema_decay", type=float, default=0.985, help="EMA weight smoothing decay (0 to disable)")
-    parser.add_argument("--num_val", type=int, default=1, help="Number of held-out training subjects for validation (1 or 2)")
+    parser.add_argument("--num_val", type=int, default=1, help="Number of held-out training subjects for validation")
     parser.add_argument("--use_head_pose", action="store_true", help="Include Head_Pose features (for Dataset_NonStationary)")
     parser.add_argument("--no_blink_suppress", action="store_true", help="Disable zero-delay soft blink compression (for ablation)")
     parser.add_argument("--rt_ms", type=float, default=250.0, help="Physiological reaction-time transition window (ms)")
@@ -418,11 +519,12 @@ def main() -> None:
     parser.add_argument("--d_state", type=int, default=16)
     parser.add_argument("--dropout", type=float, default=0.25)
     parser.add_argument("--weight_decay", type=float, default=1e-3)
-    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--epochs", type=int, default=25)
     parser.add_argument("--batch_size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--tta_lr", type=float, default=5e-4)
     parser.add_argument("--tta_steps", type=int, default=1)
+    parser.add_argument("--tta_chunk_sec", type=float, default=4.0, help="Streaming micro-chunk length (s) for online TTA")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--force_pytorch", action="store_true", help="Force pure PyTorch Mamba even if mamba-ssm is installed")
     parser.add_argument("--save_dir", type=str, default="results")
@@ -434,10 +536,11 @@ def main() -> None:
 
     use_online_scale = args.tta_mode in ("stat", "full")
     blink_suppress = not args.no_blink_suppress
+    mask_aug = not args.no_mask_aug
     print(
         f"Loading subjects from {args.data_root} (downsample={args.downsample}, "
         f"online_scale={use_online_scale}, blink_suppress={blink_suppress}, "
-        f"geom_norm={args.geom_norm}, ema_decay={args.ema_decay}, rt_ms={args.rt_ms})...",
+        f"mask_aug={mask_aug}, geom_norm={args.geom_norm}, ema_decay={args.ema_decay})...",
         flush=True,
     )
     records = load_all_subjects(
@@ -463,7 +566,8 @@ def main() -> None:
 
     rows = []
     geom_tag = "_geom" if args.geom_norm else ""
-    csv_path = os.path.join(args.save_dir, f"loso_{args.model}_tta-{args.tta_mode}{geom_tag}.csv")
+    mask_tag = "_nomask" if args.no_mask_aug else ""
+    csv_path = os.path.join(args.save_dir, f"loso_{args.model}_tta-{args.tta_mode}{geom_tag}{mask_tag}.csv")
 
     for fold_idx, test_sid in enumerate(subject_ids):
         rem = [s for s in subject_ids if s != test_sid]
@@ -475,21 +579,25 @@ def main() -> None:
             f"\n[Fold {fold_idx + 1}/{len(subject_ids)}] Test={test_sid} | Val={'+'.join(val_sids)} | Train={len(train_sids)} subjects",
             flush=True,
         )
-        model = train_one_fold(
-            args=args,
-            train_records=[records[s] for s in train_sids],
-            val_records=[records[s] for s in val_sids],
-            device=device,
-        )
+        train_recs = [records[s] for s in train_sids]
+        val_recs = [records[s] for s in val_sids]
+        model = train_one_fold(args=args, train_records=train_recs, val_records=val_recs, device=device)
 
         ckpt_path = os.path.join(args.save_dir, f"{args.model}_fold-{test_sid}.pt")
         torch.save(model.state_dict(), ckpt_path)
+
+        # Cache lightweight Source-Free feature moments on training subjects ONLY
+        source_stats = (
+            collect_source_feature_stats(model, train_recs, device) if args.tta_mode == "full" else None
+        )
 
         pred, ms_per_frame = predict_stream_online_tta(
             model=model,
             rec=records[test_sid],
             device=device,
             tta_mode=args.tta_mode,
+            source_stats=source_stats,
+            chunk_sec=args.tta_chunk_sec,
             tta_lr=args.tta_lr,
             tta_steps=args.tta_steps,
             geom_norm=args.geom_norm,
@@ -505,16 +613,14 @@ def main() -> None:
         rows.append(metrics)
 
         print(
-            f"  --> Test {test_sid} (Steady)   | H_MAE={metrics['steady_h_mae']:.2f}° H_RMSE={metrics['steady_h_rmse']:.2f}° "
-            f"(CC={metrics['steady_h_cc']:.3f}, R2={metrics['steady_h_r2']:.3f}) "
-            f"| V_MAE={metrics['steady_v_mae']:.2f}° V_RMSE={metrics['steady_v_rmse']:.2f}° "
-            f"(CC={metrics['steady_v_cc']:.3f}, R2={metrics['steady_v_r2']:.3f}) "
+            f"  --> Test {test_sid} (Steady)   | H_RMSE={metrics['steady_h_rmse']:.2f}° (CC={metrics['steady_h_cc']:.3f}, R2={metrics['steady_h_r2']:.3f}) "
+            f"| V_RMSE={metrics['steady_v_rmse']:.2f}° (CC={metrics['steady_v_cc']:.3f}, R2={metrics['steady_v_r2']:.3f}) "
             f"| 2D_RMSE={metrics['steady_2d_rmse']:.2f}° (R2={metrics['steady_2d_r2']:.3f})",
             flush=True,
         )
         print(
-            f"  --> Test {test_sid} (All)      | H_RMSE={metrics['all_h_rmse']:.2f}° V_RMSE={metrics['all_v_rmse']:.2f}° "
-            f"| 2D_RMSE={metrics['all_2d_rmse']:.2f}° (R2={metrics['all_2d_r2']:.3f}) | {ms_per_frame:.3f} ms/frame",
+            f"  --> Test {test_sid} (0-800s)   | Q1={metrics['seg1_2d_rmse']:.2f}° Q2={metrics['seg2_2d_rmse']:.2f}° "
+            f"Q3={metrics['seg3_2d_rmse']:.2f}° Q4={metrics['seg4_2d_rmse']:.2f}° | {ms_per_frame:.3f} ms/frame",
             flush=True,
         )
 
@@ -526,8 +632,8 @@ def main() -> None:
         "steady_h_mae", "steady_h_rmse", "steady_h_cc", "steady_h_r2",
         "steady_v_mae", "steady_v_rmse", "steady_v_cc", "steady_v_r2",
         "steady_2d_mae", "steady_2d_rmse", "steady_2d_r2",
-        "nonblink_h_mae", "nonblink_h_rmse",
-        "nonblink_v_mae", "nonblink_v_rmse",
+        "seg1_2d_rmse", "seg2_2d_rmse", "seg3_2d_rmse", "seg4_2d_rmse",
+        "nonblink_h_rmse", "nonblink_v_rmse",
         "all_h_rmse", "all_v_rmse",
         "all_2d_mae", "all_2d_rmse", "all_2d_r2", "ms_per_frame",
     ]:

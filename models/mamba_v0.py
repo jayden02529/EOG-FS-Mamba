@@ -178,18 +178,19 @@ class MambaV0(nn.Module):
         return "official_mamba_ssm" if self.blocks[0].use_official else "pure_pytorch_mamba"
 
     def get_tta_parameters(self):
-        """Return lightweight parameters to adapt during Online TTA (Norms + affine adapter)."""
-        params = [self.tta_scale, self.tta_bias]
+        """Return lightweight parameters to adapt during Online TTA (Norms + bias; freeze scale)."""
+        params = [self.tta_bias]
         for m in self.modules():
             if isinstance(m, nn.LayerNorm):
                 params.extend(list(m.parameters()))
         return params
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, dict]:
-        """x: (B, L, C) -> pred_gaze: (B, L, 2), aux: dict"""
+        """x: (B, L, C) -> pred_gaze: (B, L, 2), aux: {'feat': (B, L, D)}"""
         h = self.input_proj(x)
         for blk in self.blocks:
             h = blk(h)
-        raw_out = self.head(self.out_norm(h))
+        feat = self.out_norm(h)
+        raw_out = self.head(feat)
         pred = raw_out * self.tta_scale + self.tta_bias
-        return pred, {}
+        return pred, {"feat": feat}
