@@ -575,8 +575,8 @@ def main() -> None:
     parser.add_argument("--data_root", type=str, required=True, help="Path to Dataset_Stationary or Dataset_NonStationary")
     parser.add_argument("--model", type=str, default="fs_mamba_v2", choices=["mamba_v0", "fs_mamba_v1", "fs_mamba_v2"])
     parser.add_argument("--frontend", choices=FRONTEND_MODES, default="hpf", help="Causal EOG frontend")
-    parser.add_argument("--dso_f_slow", type=float, help="Override the slowest DSO leak frequency (Hz)")
-    parser.add_argument("--dso_f_fast", type=float, help="Override the fastest DSO leak frequency (Hz)")
+    parser.add_argument("--dso_f_slow", type=float, help="Override the slowest symmetric DSO leak frequency (Hz)")
+    parser.add_argument("--dso_f_fast", type=float, help="Override the fastest symmetric DSO leak frequency (Hz)")
     parser.add_argument("--dso_theta", type=float, help="Override the DSO velocity-gate threshold multiplier")
     parser.add_argument("--tta_mode", type=str, default="full", choices=["none", "stat", "full"])
     parser.add_argument("--scale_mode", choices=SCALE_MODES, help="Input scale for source training and validation")
@@ -626,8 +626,14 @@ def main() -> None:
     dso_config = None
     if dso_settings is not None:
         frequencies, theta = dso_settings
-        args.dso_f_slow, args.dso_f_fast, args.dso_theta = frequencies[0], frequencies[-1], theta
-        dso_config = {"leak_frequencies_hz": list(frequencies), "theta": theta}
+        args.dso_theta = theta
+        if isinstance(frequencies, dict):
+            leak_frequencies = {axis: list(values) for axis, values in frequencies.items()}
+            args.leak_frequencies_hz = leak_frequencies
+        else:
+            args.dso_f_slow, args.dso_f_fast = frequencies[0], frequencies[-1]
+            leak_frequencies = list(frequencies)
+        dso_config = {"leak_frequencies_hz": leak_frequencies, "theta": theta}
 
     if args.eval_only != (args.ckpt_dir is not None):
         parser.error("--eval_only and --ckpt_dir must be used together.")
@@ -664,7 +670,9 @@ def main() -> None:
             "model", "frontend", "d_model", "n_layers", "d_state", "dropout", "num_val", "downsample", "rt_ms",
             "use_head_pose", "no_blink_suppress", "geom_norm", "no_drift_subtraction",
         )
-        mismatches = [key for key in replay_keys if source_config[key] != getattr(args, key)]
+        if args.frontend == "dso_asym_8ch":
+            replay_keys += ("leak_frequencies_hz",)
+        mismatches = [key for key in replay_keys if source_config.get(key) != getattr(args, key)]
         if mismatches:
             parser.error(f"Replay arguments differ from the source training run: {', '.join(mismatches)}.")
         if source_manifest.get("dso_settings") != dso_config:

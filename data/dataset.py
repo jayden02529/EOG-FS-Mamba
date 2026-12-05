@@ -13,8 +13,9 @@ import torch
 from torch.utils.data import Dataset
 
 
-FRONTEND_MODES = ("hpf", "dso_6ch", "dso_8ch")
+FRONTEND_MODES = ("hpf", "dso_6ch", "dso_8ch", "dso_asym_8ch")
 DSO_FREQUENCIES_HZ = {"dso_6ch": (0.008, 0.025), "dso_8ch": (0.004, 0.012, 0.035)}
+DSO_ASYM_FREQUENCIES_HZ = {"h": (0.004, 0.012, 0.035), "v": (0.008, 0.025, 0.060)}
 DSO_DEFAULT_THETA = 3.5
 QDC_DRIFT_GAINS = {1: (1.0,), 2: (1.0, 0.35), 3: (1.0, 0.45, 0.15)}
 
@@ -24,7 +25,7 @@ def resolve_dso_settings(
     dso_f_slow: Optional[float] = None,
     dso_f_fast: Optional[float] = None,
     dso_theta: Optional[float] = None,
-) -> Optional[Tuple[Tuple[float, ...], float]]:
+) -> Optional[Tuple[Tuple[float, ...] | Dict[str, Tuple[float, ...]], float]]:
     """Resolve DSO frequencies and gate threshold; HPF has no DSO settings."""
     if frontend not in FRONTEND_MODES:
         raise ValueError(f"Unknown frontend {frontend!r}; expected {', '.join(FRONTEND_MODES)}.")
@@ -33,14 +34,24 @@ def resolve_dso_settings(
             raise ValueError("DSO settings require a DSO frontend.")
         return None
 
+    theta = DSO_DEFAULT_THETA if dso_theta is None else dso_theta
+    if not np.isfinite(theta) or theta <= 0.0:
+        raise ValueError("DSO frequencies and theta must be finite and positive.")
+    if frontend == "dso_asym_8ch":
+        if dso_f_slow is not None or dso_f_fast is not None:
+            raise ValueError(
+                "--dso_f_slow and --dso_f_fast apply to symmetric DSO only. "
+                "dso_asym_8ch uses fixed per-axis frequencies."
+            )
+        return DSO_ASYM_FREQUENCIES_HZ.copy(), theta
+
     defaults = DSO_FREQUENCIES_HZ[frontend]
     frequencies = (
         defaults[0] if dso_f_slow is None else dso_f_slow,
         *defaults[1:-1],
         defaults[-1] if dso_f_fast is None else dso_f_fast,
     )
-    theta = DSO_DEFAULT_THETA if dso_theta is None else dso_theta
-    if not all(np.isfinite(value) and value > 0.0 for value in (*frequencies, theta)):
+    if not all(np.isfinite(value) and value > 0.0 for value in frequencies):
         raise ValueError("DSO frequencies and theta must be finite and positive.")
     if any(slow >= fast for slow, fast in zip(frequencies, frequencies[1:])):
         raise ValueError("DSO frequencies must be strictly increasing.")
@@ -229,7 +240,19 @@ def load_subject_record(
         from data.dso import causal_online_scale_huber, velocity_gated_dso
 
         frequencies, theta = dso_settings
-        qdc = [velocity_gated_dso(bipolar, fs, frequency, theta) for frequency in frequencies]
+        if isinstance(frequencies, dict):
+            qdc = [
+                np.concatenate(
+                    (
+                        velocity_gated_dso(bipolar[:, 0:1], fs, f_h, theta),
+                        velocity_gated_dso(bipolar[:, 1:2], fs, f_v, theta),
+                    ),
+                    axis=-1,
+                )
+                for f_h, f_v in zip(frequencies["h"], frequencies["v"], strict=True)
+            ]
+        else:
+            qdc = [velocity_gated_dso(bipolar, fs, frequency, theta) for frequency in frequencies]
         scale_huber = causal_online_scale_huber
 
     if scale_mode == "fixed":

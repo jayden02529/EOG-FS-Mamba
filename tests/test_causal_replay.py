@@ -15,7 +15,7 @@ import torch.nn.functional as F
 
 from data.dataset import (
     EOGWindowDataset, SubjectRecord, causal_online_scale_norm_huber, compute_late_transition_mask,
-    compute_steady_mask, load_subject_record,
+    compute_steady_mask, load_subject_record, soft_blink_compress,
 )
 from models.fs_mamba_v1 import FSMambaV1
 from models.fs_mamba_v2 import FSMambaV2
@@ -154,7 +154,7 @@ class CausalModelTests(unittest.TestCase):
 
         with TemporaryDirectory() as temporary:
             folder = Path(temporary) / "S1"
-            for frontend, scales in (("dso_6ch", 2), ("dso_8ch", 3)):
+            for frontend, scales in (("dso_6ch", 2), ("dso_8ch", 3), ("dso_asym_8ch", 3)):
                 with self.subTest(frontend=frontend):
                     write_subject(folder, raw, targets, control)
                     savemat(folder / "Head_Pose.mat", {"Head_Pose": plane})
@@ -198,6 +198,55 @@ class CausalModelTests(unittest.TestCase):
 
 
 class FeatureLayoutTests(unittest.TestCase):
+    def test_asymmetric_dso_axis_recipe_and_weighted_training_window_layout(self):
+        from data.dso import causal_online_scale_huber, velocity_gated_dso
+
+        fs = 64.0
+        rng = np.random.default_rng(48)
+        raw = rng.normal(0.0, 18.0, (4, 96)).astype(np.float32)
+        raw[0] += np.linspace(0.0, 280.0, 96, dtype=np.float32)
+        targets = np.zeros((2, 96), dtype=np.float32)
+        targets[1, 16:] = 8.0
+        with TemporaryDirectory() as temporary:
+            folder = Path(temporary) / "S1"
+            write_subject(folder, raw, targets, np.ones(96))
+            rec = load_subject_record(
+                folder, "S1", raw_fs=fs, downsample=1, lowpass_hz=None,
+                frontend="dso_asym_8ch", scale_mode="adaptive",
+            )
+
+        h = (raw[3] - raw[2])[:, None]
+        v = (raw[0] - raw[1])[:, None]
+        streams = []
+        for f_h, f_v in ((0.004, 0.008), (0.012, 0.025), (0.035, 0.060)):
+            pair = np.column_stack((velocity_gated_dso(h, fs, f_h, 3.5), velocity_gated_dso(v, fs, f_v, 3.5)))
+            streams.append(soft_blink_compress(causal_online_scale_huber(pair, fs, variable_step=True), limit=6.0))
+        velocity = np.zeros_like(streams[-1])
+        velocity[1:] = np.clip(np.diff(streams[-1], axis=0) * (fs / 10.0), -10.0, 10.0)
+        expected = np.concatenate((*streams, velocity), axis=-1)
+        np.testing.assert_array_equal(rec.features.view(np.uint32), expected.view(np.uint32))
+        self.assertEqual(rec.n_qdc_scales, 3)
+        self.assertEqual(rec.vel_slice, (6, 8))
+
+        late = compute_late_transition_mask(rec.targets, rec.fs)
+        ds = EOGWindowDataset(
+            [rec], win_sec=1.0, augment=True, mask_aug=False, late_transition_masks=[late],
+        )
+        offset = np.array([[0.2, -0.1]], dtype=np.float32)
+        zero = np.zeros_like(offset)
+        with (
+            patch("data.dataset.np.random.uniform", side_effect=[0.0, zero]),
+            patch("data.dataset.np.random.normal", side_effect=[offset, zero, zero]),
+        ):
+            x, _, _, _, _, late_window = ds[0]
+        augmented = expected[:64].copy()
+        for start, gain in ((0, 1.0), (2, 0.45), (4, 0.15)):
+            augmented[:, start:start + 2] += gain * offset
+        np.testing.assert_array_equal(x.numpy(), augmented)
+        expected_speed = torch.linalg.vector_norm(torch.from_numpy(velocity[:64]), dim=-1)
+        torch.testing.assert_close(velocity_magnitude(x, rec.vel_slice), expected_speed, rtol=0, atol=0)
+        np.testing.assert_array_equal(late_window.numpy().nonzero()[0], np.arange(24, 32))
+
     @torch.no_grad()
     def test_explicit_velocity_slice_reaches_gate_with_or_without_pose(self):
         for width in (8, 14):
@@ -610,6 +659,51 @@ class CLIReplayTests(unittest.TestCase):
                 "--save_dir", str(root / "wrong_weight"), expected_status=2,
             )
             self.assertIn("must match the checkpoint's training weight", error)
+
+    def test_asymmetric_dso_weighted_training_and_replay_validate_both_axes(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base_args = self.tiny_loso_args(root)
+            train_dir, replay_dir = root / "train", root / "replay"
+            frontend = ["--frontend", "dso_asym_8ch", "--tta_mode", "stat"]
+            self.run_cli(base_args, *frontend, "--late_transition_weight", "0.30", "--save_dir", str(train_dir))
+            replay = ["--eval_only", "--ckpt_dir", str(train_dir)]
+            self.run_cli(base_args, *frontend, *replay, "--save_dir", str(replay_dir))
+            manifest_path = train_dir / "manifest.json"
+            stat = json.loads(manifest_path.read_text())
+            replayed = json.loads((replay_dir / "manifest.json").read_text())
+            frequencies = {"h": [0.004, 0.012, 0.035], "v": [0.008, 0.025, 0.060]}
+            for manifest in (stat, replayed):
+                self.assertTrue(manifest["complete"])
+                self.assertEqual(manifest["config"]["leak_frequencies_hz"], frequencies)
+                self.assertEqual(manifest["config"]["late_transition_weight"], 0.30)
+                self.assertEqual(manifest["dso_settings"], {"leak_frequencies_hz": frequencies, "theta": 3.5})
+                self.assertEqual(manifest["metrics_csv"], "loso_fs_mamba_v2_tta-stat_dso_asym_8ch_ltw-0.3.csv")
+            for sid, fold in stat["folds"].items():
+                with (
+                    np.load(train_dir / fold["predictions"]) as original,
+                    np.load(replay_dir / replayed["folds"][sid]["predictions"]) as predictions,
+                ):
+                    np.testing.assert_array_equal(original["pred"], predictions["pred"])
+                    self.assertTrue(np.isfinite(predictions["pred"]).all())
+
+            for key, axis, message in (
+                ("config", "v", "Replay arguments differ from the source training run: leak_frequencies_hz"),
+                ("dso_settings", "h", "Replay DSO settings differ from the source training run"),
+            ):
+                with self.subTest(key=key):
+                    changed = json.loads(json.dumps(stat))
+                    changed[key]["leak_frequencies_hz"][axis][-1] += 0.001
+                    manifest_path.write_text(json.dumps(changed))
+                    error = self.run_cli(
+                        base_args, *frontend, *replay, "--save_dir", str(root / "wrong_recipe"), expected_status=2,
+                    )
+                    self.assertIn(message, error)
+
+            error = self.run_cli(
+                base_args, *frontend, "--dso_f_fast", "0.06", "--save_dir", str(root / "ambiguous"), expected_status=2,
+            )
+            self.assertIn("apply to symmetric DSO only", error)
 
     def run_cli(self, base_args, *extra_args, expected_status=0):
         env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
