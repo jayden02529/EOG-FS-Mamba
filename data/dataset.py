@@ -149,6 +149,19 @@ def compute_steady_mask(targets: np.ndarray, fs: float, rt_ms: float = 250.0, ju
     return mask
 
 
+def compute_late_transition_mask(
+    targets: np.ndarray, fs: float, rt_ms: float = 250.0, jump_thresh_deg: float = 0.5
+) -> np.ndarray:
+    """Select the second half of the transition after the most recent target jump."""
+    rt_frames = max(1, int(round(rt_ms / 1000.0 * fs)))
+    early_frames = max(0, int(round(0.5 * rt_ms / 1000.0 * fs)))
+    jumps = np.flatnonzero(np.linalg.norm(np.diff(targets, axis=0), axis=-1) > jump_thresh_deg) + 1
+    last_jump = np.full(len(targets), -rt_frames, dtype=np.int64)
+    last_jump[jumps] = jumps
+    age = np.arange(len(targets)) - np.maximum.accumulate(last_jump)
+    return (age >= early_frames) & (age < rt_frames)
+
+
 def load_subject_record(
     subject_dir: str,
     subject_id: str,
@@ -324,12 +337,15 @@ class EOGWindowDataset(Dataset):
         mask_aug: bool = True,
         drift_std: float = 0.25,
         rot_deg: float = 8.0,
+        *,
+        late_transition_masks: Optional[List[np.ndarray]] = None,
     ):
         self.records = records
         self.augment = augment
         self.mask_aug = mask_aug
         self.drift_std = drift_std
         self.rot_deg = rot_deg
+        self.late_transition_masks = late_transition_masks
         self.samples: List[Tuple[int, int, int]] = []
 
         for r_idx, rec in enumerate(records):
@@ -422,10 +438,14 @@ class EOGWindowDataset(Dataset):
         else:
             syn_drift = np.zeros((len(y), 2), dtype=np.float32)
 
-        return (
+        sample = (
             torch.from_numpy(x.copy()),
             torch.from_numpy(y.copy()),
             torch.from_numpy(cs.copy()),
             torch.from_numpy(syn_drift.copy()),
             torch.from_numpy(steady.copy()),
         )
+        if self.late_transition_masks is None:
+            return sample
+        late = self.late_transition_masks[r_idx][start:end].astype(np.float32)
+        return (*sample, torch.from_numpy(late))

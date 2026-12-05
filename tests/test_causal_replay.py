@@ -11,12 +11,16 @@ from unittest.mock import patch
 import numpy as np
 from scipy.io import savemat
 import torch
+import torch.nn.functional as F
 
-from data.dataset import EOGWindowDataset, SubjectRecord, causal_online_scale_norm_huber, load_subject_record
+from data.dataset import (
+    EOGWindowDataset, SubjectRecord, causal_online_scale_norm_huber, compute_late_transition_mask,
+    compute_steady_mask, load_subject_record,
+)
 from models.fs_mamba_v1 import FSMambaV1
 from models.fs_mamba_v2 import FSMambaV2
 from models.mamba_v0 import MambaV0
-from train_loso import collect_source_feature_stats, predict_stream_online_tta, velocity_magnitude
+from train_loso import collect_source_feature_stats, compute_loss, predict_stream_online_tta, velocity_magnitude
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -266,6 +270,73 @@ class FeatureLayoutTests(unittest.TestCase):
                 np.testing.assert_array_equal(augmented, expected)
 
 
+class LateTransitionTests(unittest.TestCase):
+    def test_late_mask_resets_on_jumps_and_slices_at_window_boundaries(self):
+        fs = 64.0
+        for jumps, expected_late in (
+            ([31], [range(39, 47)]),  # Last frame of the first window
+            ([32], [range(40, 48)]),  # First frame of the next window
+            ([20, 30], [range(28, 30), range(38, 46)]),  # Reset when a second jump arrives
+            ([86], [range(94, 96)]),  # Clip the late window at the recording end
+            ([], []),
+        ):
+            with self.subTest(jumps=jumps):
+                targets = np.zeros((96, 2), dtype=np.float32)
+                targets[60:, 1] = 0.4  # Sub-threshold step
+                for jump in jumps:
+                    targets[jump:, 0] += 10.0
+                steady = compute_steady_mask(targets, fs)
+                late = compute_late_transition_mask(targets, fs)
+                expected = np.zeros(len(targets), dtype=bool)
+                for indices in expected_late:
+                    expected[list(indices)] = True
+                np.testing.assert_array_equal(late, expected)
+                self.assertFalse(np.any(steady & late))
+
+                rec = replace(synthetic_record(np.zeros((96, 6), dtype=np.float32)), targets=targets, steady_mask=steady)
+                ds = EOGWindowDataset([rec], win_sec=0.5, stride_sec=0.5, late_transition_masks=[late])
+                for i, (_, start, end) in enumerate(ds.samples):
+                    _, y, _, _, steady_window, late_window = ds[i]
+                    np.testing.assert_array_equal(y.numpy(), targets[start:end])
+                    np.testing.assert_array_equal(steady_window.numpy(), steady[start:end])
+                    np.testing.assert_array_equal(late_window.numpy(), expected[start:end])
+
+    def test_default_loss_and_gradients_are_bit_exact_and_only_gaze_is_reweighted(self):
+        rng = torch.Generator().manual_seed(123)
+        pred = torch.randn(2, 32, 2, generator=rng).requires_grad_()
+        target = torch.randn(2, 32, 2, generator=rng)
+        drift_hat = torch.randn(2, 32, 2, generator=rng).requires_grad_()
+        syn_drift = torch.randn(2, 32, 2, generator=rng)
+        steady = torch.ones(2, 32)
+        steady[:, 8:24] = 0.0
+        late = torch.zeros_like(steady)
+        late[:, 16:24] = 1.0
+
+        # The 4e23eff loss, including the reduction order and denominators.
+        w = steady + (1.0 - steady) * 0.15
+        per_gaze = F.smooth_l1_loss(pred, target, beta=1.0, reduction="none").mean(dim=-1)
+        w_vel = w[:, 1:] * w[:, :-1]
+        dp, dt = pred[:, 1:] - pred[:, :-1], target[:, 1:] - target[:, :-1]
+        per_vel = F.smooth_l1_loss(dp, dt, beta=0.5, reduction="none").mean(dim=-1)
+        vel = (per_vel * w_vel).sum() / (w_vel.sum() + 1e-6)
+        drift_sup = F.smooth_l1_loss(drift_hat, syn_drift, beta=0.2)
+        drift_smooth = torch.mean((drift_hat[:, 1:] - drift_hat[:, :-1]) ** 2)
+        aux = {"drift_hat": drift_hat}
+        for weight in (None, 0.30):
+            with self.subTest(weight=weight):
+                w_gaze = w if weight is None else torch.where(late.bool(), weight, w)
+                gaze = (per_gaze * w_gaze).sum() / (w_gaze.sum() + 1e-6)
+                expected = gaze + 0.15 * vel + 0.1 * (drift_sup + 5.0 * drift_smooth)
+                actual = compute_loss(
+                    pred, target, aux, syn_drift, steady,
+                    late_transition_mask=late, late_transition_weight=weight,
+                )
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                expected_grad = torch.autograd.grad(expected, (pred, drift_hat), retain_graph=True)
+                actual_grad = torch.autograd.grad(actual, (pred, drift_hat))
+                torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+
+
 class OnlineTTATests(unittest.TestCase):
     def test_three_scale_tta_perturbs_only_qdc_pairs(self):
         captured = []
@@ -422,6 +493,7 @@ class CLIReplayTests(unittest.TestCase):
             source_manifest_path = checkpoint_dir / "manifest.json"
             source_manifest = json.loads(source_manifest_path.read_text())
             self.assertEqual(source_manifest["config"].pop("frontend"), "hpf")
+            self.assertIsNone(source_manifest["config"].pop("late_transition_weight"))
             source_manifest_path.write_text(json.dumps(source_manifest))
 
             for mode, directory, extra_args in (
@@ -507,6 +579,37 @@ class CLIReplayTests(unittest.TestCase):
                 "--save_dir", str(root / "wrong_recipe"), expected_status=2,
             )
             self.assertIn("Replay DSO settings differ from the source training run", error)
+
+    def test_replay_retains_the_source_late_transition_weight(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base_args = self.tiny_loso_args(root)
+            stat_dir = root / "stat"
+            replay_dir = root / "replay"
+            self.run_cli(
+                base_args, "--tta_mode", "stat", "--late_transition_weight", "0.30", "--save_dir", str(stat_dir),
+            )
+            replay = ["--eval_only", "--ckpt_dir", str(stat_dir), "--tta_mode", "stat"]
+            self.run_cli(base_args, *replay, "--save_dir", str(replay_dir))
+            stat = json.loads((stat_dir / "manifest.json").read_text())
+            replayed = json.loads((replay_dir / "manifest.json").read_text())
+            for manifest in (stat, replayed):
+                self.assertTrue(manifest["complete"])
+                self.assertEqual(manifest["config"]["late_transition_weight"], 0.30)
+                self.assertTrue(manifest["metrics_csv"].endswith("_ltw-0.3.csv"))
+            for sid, fold in stat["folds"].items():
+                replay_fold = replayed["folds"][sid]
+                self.assertEqual(replay_fold["checkpoint"], fold["checkpoint"])
+                with (
+                    np.load(stat_dir / fold["predictions"]) as original,
+                    np.load(replay_dir / replay_fold["predictions"]) as replayed_predictions,
+                ):
+                    np.testing.assert_array_equal(original["pred"], replayed_predictions["pred"])
+            error = self.run_cli(
+                base_args, *replay, "--late_transition_weight", "0.4",
+                "--save_dir", str(root / "wrong_weight"), expected_status=2,
+            )
+            self.assertIn("must match the checkpoint's training weight", error)
 
     def run_cli(self, base_args, *extra_args, expected_status=0):
         env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")

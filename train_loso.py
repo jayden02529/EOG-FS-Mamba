@@ -24,6 +24,7 @@ from data.dataset import (
     QDC_DRIFT_GAINS,
     EOGWindowDataset,
     SubjectRecord,
+    compute_late_transition_mask,
     load_all_subjects,
     resolve_dso_settings,
 )
@@ -110,11 +111,17 @@ def compute_loss(
     lambda_vel: float = 0.15,
     lambda_drift: float = 0.1,
     transition_weight: float = 0.15,
+    *,
+    late_transition_mask: Optional[torch.Tensor] = None,
+    late_transition_weight: Optional[float] = None,
 ) -> torch.Tensor:
     """Physics-consistent multi-objective loss with reaction-time transition downweighting."""
     w = steady_mask + (1.0 - steady_mask) * transition_weight
+    w_gaze = w
+    if late_transition_weight is not None and late_transition_mask is not None:
+        w_gaze = w + (1.0 - steady_mask) * late_transition_mask * (late_transition_weight - transition_weight)
     per_elem_gaze = F.smooth_l1_loss(pred, target, beta=1.0, reduction="none").mean(dim=-1)
-    loss_gaze = (per_elem_gaze * w).sum() / (w.sum() + 1e-6)
+    loss_gaze = (per_elem_gaze * w_gaze).sum() / (w_gaze.sum() + 1e-6)
 
     dp = pred[:, 1:] - pred[:, :-1]
     dt = target[:, 1:] - target[:, :-1]
@@ -441,6 +448,12 @@ def train_one_fold(
     use_ema = args.ema_decay > 0.0
     ema_model = copy.deepcopy(model).to(device) if use_ema else None
 
+    late_transition_weight = getattr(args, "late_transition_weight", None)
+    late_transition_masks = None
+    if late_transition_weight is not None:
+        late_transition_masks = [
+            compute_late_transition_mask(rec.targets, rec.fs, args.rt_ms) for rec in train_records
+        ]
     ds_records = _with_canonical_targets(train_records) if args.geom_norm else train_records
     train_ds = EOGWindowDataset(
         ds_records,
@@ -448,6 +461,7 @@ def train_one_fold(
         stride_sec=args.stride_sec,
         augment=True,
         mask_aug=not args.no_mask_aug,
+        late_transition_masks=late_transition_masks,
     )
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=False)
 
@@ -462,7 +476,7 @@ def train_one_fold(
         t_ep = time.perf_counter()
         model.train()
         total_loss = 0.0
-        for xb, yb, _, drift_b, steady_b in train_loader:
+        for xb, yb, _, drift_b, steady_b, *late in train_loader:
             xb = xb.to(device)
             yb = yb.to(device)
             drift_b = drift_b.to(device)
@@ -470,7 +484,11 @@ def train_one_fold(
 
             optimizer.zero_grad()
             pred, aux = model(xb)
-            loss = compute_loss(pred, yb, aux, drift_b, steady_b, lambda_drift=lambda_drift)
+            loss = compute_loss(
+                pred, yb, aux, drift_b, steady_b, lambda_drift=lambda_drift,
+                late_transition_mask=late[0].to(device) if late else None,
+                late_transition_weight=late_transition_weight,
+            )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
             optimizer.step()
@@ -572,6 +590,10 @@ def main() -> None:
     parser.add_argument("--lambda_drift", type=float, default=0.1, help="Weight of the supervised drift loss")
     parser.add_argument("--no_drift_subtraction", action="store_true", help="Disable v2 angle subtraction while keeping the drift head")
     parser.add_argument("--rt_ms", type=float, default=250.0, help="Physiological reaction-time transition window (ms)")
+    parser.add_argument(
+        "--late_transition_weight", type=float, default=None,
+        help="Gaze loss weight on the second half of the reaction-time window (disabled by default)",
+    )
     parser.add_argument("--downsample", type=int, default=4, help="Downsample factor from 256 Hz (4 -> 64 Hz)")
     parser.add_argument("--win_sec", type=float, default=8.0, help="Training window length in seconds")
     parser.add_argument("--stride_sec", type=float, default=2.0, help="Training window stride in seconds")
@@ -619,6 +641,10 @@ def main() -> None:
         parser.error("Invalid TTA settings or drift-loss weight.")
     if args.no_drift_subtraction and args.model != "fs_mamba_v2":
         parser.error("--no_drift_subtraction applies to fs_mamba_v2.")
+    if args.late_transition_weight is not None and (
+        not np.isfinite(args.late_transition_weight) or args.late_transition_weight < 0.0
+    ):
+        parser.error("--late_transition_weight must be finite and non-negative.")
 
     save_dir = Path(args.save_dir).resolve()
     ckpt_dir = args.ckpt_dir.resolve() if args.ckpt_dir is not None else None
@@ -645,6 +671,10 @@ def main() -> None:
             parser.error("Replay DSO settings differ from the source training run.")
         if args.scale_mode is not None and args.scale_mode != source_manifest["source_scale_mode"]:
             parser.error("Source scaling is fixed by the checkpoint. Use --eval_scale_mode for a test-only override.")
+        source_weight = source_config.get("late_transition_weight")
+        if args.late_transition_weight is not None and args.late_transition_weight != source_weight:
+            parser.error("--late_transition_weight must match the checkpoint's training weight during replay.")
+        args.late_transition_weight = source_weight
 
     default_scale = "fixed" if args.tta_mode == "none" else "adaptive"
     source_scale_mode = source_manifest["source_scale_mode"] if source_manifest else args.scale_mode or default_scale
@@ -696,7 +726,8 @@ def main() -> None:
     geom_tag = "_geom" if args.geom_norm else ""
     mask_tag = "_nomask" if args.no_mask_aug else ""
     frontend_tag = "" if args.frontend == "hpf" else f"_{args.frontend}"
-    csv_path = save_dir / f"loso_{args.model}_tta-{args.tta_mode}{geom_tag}{mask_tag}{frontend_tag}.csv"
+    late_tag = "" if args.late_transition_weight is None else f"_ltw-{args.late_transition_weight}"
+    csv_path = save_dir / f"loso_{args.model}_tta-{args.tta_mode}{geom_tag}{mask_tag}{frontend_tag}{late_tag}.csv"
     manifest_path = save_dir / "manifest.json"
     manifest = {
         "format_version": 1,
