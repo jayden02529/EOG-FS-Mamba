@@ -81,14 +81,17 @@ class PurePyTorchMamba(nn.Module):
         dA = torch.exp(torch.einsum("bld,dn->bldn", dt, A))
         dB_x = torch.einsum("bld,bln,bld->bldn", dt, B_sel, x)
 
-        # Strictly causal sequential scan
-        h = torch.zeros(B, self.d_inner, self.d_state, device=u.device, dtype=u.dtype)
-        ys = []
-        for t in range(L):
-            h = dA[:, t] * h + dB_x[:, t]
-            y_t = torch.einsum("bdn,bn->bd", h, C_sel[:, t])
-            ys.append(y_t)
-        y = torch.stack(ys, dim=1)  # (B, L, d_inner)
+        # Strictly causal parallel associative scan (Hillis-Steele, O(log L) GPU ops)
+        a_cur = dA
+        b_cur = dB_x
+        step = 1
+        while step < L:
+            b_tail = a_cur[:, step:] * b_cur[:, :-step] + b_cur[:, step:]
+            a_tail = a_cur[:, step:] * a_cur[:, :-step]
+            b_cur = torch.cat([b_cur[:, :step], b_tail], dim=1)
+            a_cur = torch.cat([a_cur[:, :step], a_tail], dim=1)
+            step *= 2
+        y = torch.einsum("bldn,bln->bld", b_cur, C_sel)  # (B, L, d_inner)
 
         y = y + x * self.D.unsqueeze(0).unsqueeze(0)
         y = y * F.silu(z)

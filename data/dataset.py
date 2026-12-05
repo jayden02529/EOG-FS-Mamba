@@ -24,6 +24,7 @@ class SubjectRecord:
     features: np.ndarray        # (N, C) float32
     targets: np.ndarray         # (N, 2) float32, [horizontal_deg, vertical_deg]
     control_signal: np.ndarray  # (N,) int64, 1=saccade1, 2=saccade2, 3=blink
+    steady_mask: np.ndarray     # (N,) bool, True when >= rt_ms after any target jump
     fs: float
     pd: float
     dist_screen: float
@@ -45,21 +46,36 @@ def causal_lowpass(x: np.ndarray, fs: float, cutoff_hz: float = 15.0, order: int
     return lfilter(b, a, x, axis=0).astype(np.float32)
 
 
+def causal_median_filter_1d(x: np.ndarray, win_samples: int) -> np.ndarray:
+    """Strictly causal 1D rolling median filter (preserves saccade steps, suppresses blink spikes)."""
+    if win_samples <= 1:
+        return x.astype(np.float32, copy=True)
+    n = len(x)
+    # Pad left with edge value so window [i - win_samples + 1, i] is strictly causal
+    padded = np.pad(x, (win_samples - 1, 0), mode="edge")
+    # Vectorized sliding window view: shape (n, win_samples)
+    strides = (padded.strides[0], padded.strides[0])
+    windows = np.lib.stride_tricks.as_strided(padded, shape=(n, win_samples), strides=strides)
+    return np.median(windows, axis=1).astype(np.float32)
+
+
+def causal_blink_suppress(bipolar: np.ndarray, fs: float, veog_win_s: float = 0.30, heog_win_s: float = 0.10) -> np.ndarray:
+    """Strictly causal impulse suppression for blink spikes (stronger on VEOG, mild on HEOG)."""
+    out = bipolar.copy()
+    win_h = max(1, int(round(heog_win_s * fs)))
+    win_v = max(1, int(round(veog_win_s * fs)))
+    out[:, 0] = causal_median_filter_1d(out[:, 0], win_h)
+    out[:, 1] = causal_median_filter_1d(out[:, 1], win_v)
+    return out
+
+
 def causal_ema_detrend(
     x: np.ndarray,
     fs: float,
     tau_mean_s: float = 30.0,
     clip_spike: Optional[float] = None,
 ) -> np.ndarray:
-    """Strictly causal exponential moving average baseline removal.
-
-    Args:
-        x: (N, C) array.
-        fs: Sampling rate in Hz.
-        tau_mean_s: Time constant (seconds) for slow baseline tracking.
-        clip_spike: If set, limits large transient deviations (e.g. blinks) from
-            corrupting the running baseline estimate.
-    """
+    """Strictly causal exponential moving average baseline removal."""
     alpha = 1.0 / max(tau_mean_s * fs, 1.0)
     n, c = x.shape
     out = np.empty((n, c), dtype=np.float32)
@@ -97,6 +113,18 @@ def causal_online_scale_norm(
     return out
 
 
+def compute_steady_mask(targets: np.ndarray, fs: float, rt_ms: float = 250.0, jump_thresh_deg: float = 0.5) -> np.ndarray:
+    """Mark frames at least `rt_ms` after any stimulus target jump as steady-state fixation frames."""
+    n = len(targets)
+    mask = np.ones(n, dtype=bool)
+    rt_samples = max(1, int(round((rt_ms / 1000.0) * fs)))
+    diffs = np.linalg.norm(np.diff(targets, axis=0), axis=-1)
+    jump_indices = np.where(diffs > jump_thresh_deg)[0] + 1
+    for j in jump_indices:
+        mask[j : min(n, j + rt_samples)] = False
+    return mask
+
+
 def load_subject_record(
     subject_dir: str,
     subject_id: str,
@@ -107,6 +135,8 @@ def load_subject_record(
     use_velocity: bool = True,
     use_head_pose: bool = False,
     online_scale_norm: bool = False,
+    blink_suppress: bool = True,
+    rt_ms: float = 250.0,
 ) -> SubjectRecord:
     """Load and causally preprocess one subject folder from University of Malta EOG dataset."""
     eog = _extract_first_var(sio.loadmat(os.path.join(subject_dir, "EOG.mat")))            # (4, N)
@@ -138,18 +168,20 @@ def load_subject_record(
         targets = targets[::downsample]
         cs = cs[::downsample]
 
+    # Strictly causal blink spike suppression (rolling median preserves saccade edges)
+    if blink_suppress:
+        bipolar = causal_blink_suppress(bipolar, fs=fs, veog_win_s=0.30, heog_win_s=0.10)
+
     # Causal quasi-DC baseline removal (preserves sustained fixation plateaus)
     qdc = causal_ema_detrend(bipolar, fs=fs, tau_mean_s=tau_mean_s, clip_spike=1200.0)
     if online_scale_norm:
         qdc_norm = causal_online_scale_norm(qdc, fs=fs, tau_std_s=60.0, init_std=150.0, clip_spike=800.0)
     else:
-        # Fixed physical scaling (~150 uV typical dynamic range) to keep neural inputs well-conditioned
         qdc_norm = qdc / 150.0
 
     feat_list = [qdc_norm]
 
     if use_velocity:
-        # Causal first-order difference (velocity stream), immune to slow baseline drift
         vel = np.zeros_like(qdc_norm)
         vel[1:] = (qdc_norm[1:] - qdc_norm[:-1]) * (fs / 10.0)
         vel = np.clip(vel, -10.0, 10.0)
@@ -161,18 +193,20 @@ def load_subject_record(
             hp = _extract_first_var(sio.loadmat(hp_path))[:, valid_mask].T.astype(np.float32)  # (N, 3)
             if downsample > 1:
                 hp = hp[::downsample]
-            hp_norm = hp / 20.0  # ~20 deg typical head range
+            hp_norm = hp / 20.0
             hp_vel = np.zeros_like(hp_norm)
             hp_vel[1:] = (hp_norm[1:] - hp_norm[:-1]) * (fs / 10.0)
             feat_list.extend([hp_norm, np.clip(hp_vel, -10.0, 10.0)])
 
     features = np.concatenate(feat_list, axis=-1).astype(np.float32)
+    steady_mask = compute_steady_mask(targets, fs=fs, rt_ms=rt_ms)
 
     return SubjectRecord(
         subject_id=subject_id,
         features=features,
         targets=targets,
         control_signal=cs,
+        steady_mask=steady_mask,
         fs=fs,
         pd=pd_val,
         dist_screen=dist_val,
@@ -187,6 +221,8 @@ def load_all_subjects(
     use_velocity: bool = True,
     use_head_pose: bool = False,
     online_scale_norm: bool = False,
+    blink_suppress: bool = True,
+    rt_ms: float = 250.0,
 ) -> Dict[str, SubjectRecord]:
     """Load all subject folders (S1, S2, ...) sorted numerically."""
     subj_dirs = sorted(
@@ -207,6 +243,8 @@ def load_all_subjects(
             use_velocity=use_velocity,
             use_head_pose=use_head_pose,
             online_scale_norm=online_scale_norm,
+            blink_suppress=blink_suppress,
+            rt_ms=rt_ms,
         )
     return records
 
@@ -240,17 +278,12 @@ class EOGWindowDataset(Dataset):
         return len(self.samples)
 
     def _apply_augmentation(self, x: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
-        """Inject synthetic slow baseline drift & small-angle electrode crosstalk rotation.
-
-        Returns:
-            x_aug: Augmented input features (L, C).
-            syn_drift: Ground-truth synthetic slow drift injected on quasi-DC channels (L, 2).
-        """
+        """Inject synthetic slow baseline drift & small-angle electrode crosstalk rotation."""
         L, C = x.shape
         x_aug = x.copy()
         t = np.linspace(0.0, 1.0, L, dtype=np.float32)[:, None]
 
-        # 1. Small-angle electrode crosstalk rotation (only on H/V EOG pair & velocity pair)
+        # 1. Small-angle electrode crosstalk rotation
         theta = np.deg2rad(np.random.uniform(-self.rot_deg, self.rot_deg))
         c_t, s_t = np.cos(theta), np.sin(theta)
         rot = np.array([[c_t, -s_t], [s_t, c_t]], dtype=np.float32)
@@ -258,7 +291,7 @@ class EOGWindowDataset(Dataset):
         if C >= 4:
             x_aug[:, 2:4] = x_aug[:, 2:4] @ rot.T
 
-        # 2. Synthetic slow baseline drift (linear + low-freq sinusoid) on quasi-DC channels
+        # 2. Synthetic slow baseline drift on quasi-DC channels
         offset = np.random.normal(0.0, self.drift_std, size=(1, 2)).astype(np.float32)
         slope = np.random.normal(0.0, self.drift_std, size=(1, 2)).astype(np.float32)
         amp = np.random.normal(0.0, self.drift_std * 0.5, size=(1, 2)).astype(np.float32)
@@ -274,6 +307,7 @@ class EOGWindowDataset(Dataset):
         x = rec.features[start:end]
         y = rec.targets[start:end]
         cs = rec.control_signal[start:end]
+        steady = rec.steady_mask[start:end].astype(np.float32)
 
         if self.augment:
             x, syn_drift = self._apply_augmentation(x)
@@ -285,4 +319,5 @@ class EOGWindowDataset(Dataset):
             torch.from_numpy(y.copy()),
             torch.from_numpy(cs.copy()),
             torch.from_numpy(syn_drift.copy()),
+            torch.from_numpy(steady.copy()),
         )
