@@ -12,11 +12,11 @@ import numpy as np
 from scipy.io import savemat
 import torch
 
-from data.dataset import SubjectRecord, causal_online_scale_norm_huber, load_subject_record
+from data.dataset import EOGWindowDataset, SubjectRecord, causal_online_scale_norm_huber, load_subject_record
 from models.fs_mamba_v1 import FSMambaV1
 from models.fs_mamba_v2 import FSMambaV2
 from models.mamba_v0 import MambaV0
-from train_loso import collect_source_feature_stats, predict_stream_online_tta
+from train_loso import collect_source_feature_stats, predict_stream_online_tta, velocity_magnitude
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -129,8 +129,170 @@ class CausalModelTests(unittest.TestCase):
             self.assertFalse(np.array_equal(relabeled.steady_mask, expected.steady_mask))
             np.testing.assert_array_equal(relabeled.features, expected.features)
 
+    def test_dso_frontends_are_bit_exact_under_prefix_truncation_and_future_artifacts(self):
+        downsample = 4
+        retained_frames = 513
+        raw_cut = retained_frames * downsample
+        rng = np.random.default_rng(203)
+        t = np.arange(4097) / 256.0
+        raw = rng.normal(0.0, 0.8, (4, len(t)))
+        raw[0] += 155.0 * t + 1200.0 * np.exp(-((t - 7.8) / 0.07) ** 2)
+        raw[3] += 220.0 * np.sin(2.0 * np.pi * 0.12 * t) - 90.0 * t
+        plane = np.vstack([2.0 * t, -1.0 * t, np.sin(t)])
+        targets = np.vstack([np.floor(t) % 10.0, np.floor(t / 2.0)])
+        control = np.ones(len(t))
+        control[-1] = 30
+        corrupted = raw.copy()
+        corrupted[0, raw_cut:] += 1e6 + rng.normal(0.0, 2e5, len(t) - raw_cut)
+        corrupted[3, raw_cut:] -= 1e6
+        truncated_control = control[: raw_cut + 1].copy()
+        truncated_control[-1] = 30
+
+        with TemporaryDirectory() as temporary:
+            folder = Path(temporary) / "S1"
+            for frontend, scales in (("dso_6ch", 2), ("dso_8ch", 3)):
+                with self.subTest(frontend=frontend):
+                    write_subject(folder, raw, targets, control)
+                    savemat(folder / "Head_Pose.mat", {"Head_Pose": plane})
+                    features = load_subject_record(folder, "S1", frontend=frontend, scale_mode="adaptive")
+                    self.assertEqual(features.n_qdc_scales, scales)
+                    self.assertEqual(features.features.shape, (1024, 2 * scales + 2))
+
+                    opts = dict(frontend=frontend, scale_mode="adaptive", use_head_pose=True)
+                    full = load_subject_record(folder, "S1", **opts)
+                    vel_start = 2 * scales
+                    self.assertEqual(full.vel_slice, (vel_start, vel_start + 2))
+                    self.assertEqual(full.features.shape, (1024, vel_start + 8))
+                    np.testing.assert_array_equal(full.features[:, : vel_start + 2], features.features)
+
+                    write_subject(folder, corrupted, targets, control)
+                    modified = load_subject_record(folder, "S1", **opts)
+                    future_difference = modified.features[retained_frames:] - full.features[retained_frames:]
+                    self.assertGreater(np.max(np.abs(future_difference)), 0.1)
+
+                    write_subject(folder, raw[:, : raw_cut + 1], targets[:, : raw_cut + 1], truncated_control)
+                    savemat(folder / "Head_Pose.mat", {"Head_Pose": plane[:, : raw_cut + 1]})
+                    truncated = load_subject_record(folder, "S1", **opts)
+
+                    prefix = full.features[:retained_frames]
+                    self.assertEqual(np.max(np.abs(truncated.features - prefix)), 0.0)
+                    self.assertEqual(np.max(np.abs(modified.features[:retained_frames] - prefix)), 0.0)
+                    np.testing.assert_array_equal(truncated.features.view(np.uint32), prefix.view(np.uint32))
+                    np.testing.assert_array_equal(
+                        modified.features[:retained_frames].view(np.uint32), prefix.view(np.uint32)
+                    )
+                    self.assertTrue(np.isfinite(full.features).all())
+
+                    expected = np.zeros_like(full.features[:, full.vel_slice[0] : full.vel_slice[1]])
+                    fastest = full.features[:, vel_start - 2 : vel_start]
+                    expected[1:] = np.clip(np.diff(fastest, axis=0) * (full.fs / 10.0), -10.0, 10.0)
+                    np.testing.assert_array_equal(full.features[:, vel_start : vel_start + 2], expected)
+                    np.testing.assert_array_equal(
+                        full.features[:, vel_start + 2 : vel_start + 5],
+                        plane[:, :-1:downsample].T.astype(np.float32) / 20.0,
+                    )
+
+
+class FeatureLayoutTests(unittest.TestCase):
+    @torch.no_grad()
+    def test_explicit_velocity_slice_reaches_gate_with_or_without_pose(self):
+        for width in (8, 14):
+            with self.subTest(width=width):
+                features = torch.full((1, 16, width), 80.0)
+                features[..., 6:8] = torch.tensor([3.0, 4.0])
+                record = replace(synthetic_record(features[0].numpy()), n_qdc_scales=3)
+                self.assertEqual(record.vel_slice, (6, 8))
+                expected = torch.full((1, 16), 5.0)
+                torch.testing.assert_close(velocity_magnitude(features, record.vel_slice), expected)
+
+                model = FSMambaV2(in_channels=width, vel_slice=record.vel_slice, force_pytorch=True).eval()
+                captured = []
+                hook = model.gate_proj.register_forward_pre_hook(
+                    lambda _module, inputs: captured.append(inputs[0][..., -1])
+                )
+                try:
+                    predictions, _ = model(features)
+                finally:
+                    hook.remove()
+                self.assertEqual(predictions.shape, (1, 16, 2))
+                self.assertEqual(len(captured), 1)
+                torch.testing.assert_close(captured[0], expected)
+
+    def test_v2_rejects_invalid_velocity_slices(self):
+        for vel_slice in ((6, 9), (7, 9), (-1, 1)):
+            with self.subTest(vel_slice=vel_slice):
+                with self.assertRaisesRegex(ValueError, "exactly two velocity channels"):
+                    FSMambaV2(in_channels=8, vel_slice=vel_slice, force_pytorch=True)
+
+    def test_augmentation_rotates_each_eog_pair_and_scales_drift_without_touching_pose(self):
+        dataset = EOGWindowDataset([], mask_aug=False)
+        drift = np.array([[0.20, -0.10]], dtype=np.float32)
+        zero = np.zeros((1, 2), dtype=np.float32)
+        for width in (8, 14):
+            with self.subTest(width=width):
+                features = np.broadcast_to(np.arange(1, width + 1, dtype=np.float32) / 100, (32, width)).copy()
+                with (
+                    patch("data.dataset.np.random.uniform", side_effect=[90.0, zero]),
+                    patch("data.dataset.np.random.normal", side_effect=[drift, zero, zero]),
+                ):
+                    augmented, injected = dataset._apply_augmentation(features, 64.0, n_qdc_scales=3)
+                np.testing.assert_array_equal(injected, np.broadcast_to(drift, (32, 2)))
+                expected = features.copy()
+                expected[:, 0:8:2] = -features[:, 1:8:2]
+                expected[:, 1:8:2] = features[:, 0:8:2]
+                for idx, gain in enumerate((1.0, 0.45, 0.15)):
+                    expected[:, 2 * idx : 2 * idx + 2] += gain * drift
+                np.testing.assert_allclose(augmented, expected, atol=1e-7, rtol=0)
+                np.testing.assert_array_equal(augmented[:, 8:], features[:, 8:])
+
+    def test_augmentation_can_drop_last_qdc_pair_and_uses_correct_blink_channels(self):
+        dataset = EOGWindowDataset([], mask_aug=True)
+        zero = np.zeros((1, 2), dtype=np.float32)
+        for width in (8, 14):
+            with self.subTest(width=width):
+                features = np.broadcast_to(np.arange(1, width + 1, dtype=np.float32) / 100, (32, width)).copy()
+                with (
+                    patch("data.dataset.np.random.rand", side_effect=[0.95, 0.0, 0.95, 0.0]),
+                    patch("data.dataset.np.random.uniform", side_effect=[0.0, zero, 0.2, 16.0, 2.0]),
+                    patch("data.dataset.np.random.normal", return_value=zero),
+                    patch("data.dataset.np.random.choice", return_value=1.0),
+                ):
+                    augmented, _ = dataset._apply_augmentation(features, 64.0, n_qdc_scales=3)
+                expected = features.copy()
+                expected[:, 4:6] = 0
+                pulse = 2.0 * np.exp(-0.5 * ((np.arange(32, dtype=np.float32) - 16.0) / 3.2) ** 2)
+                expected[:, 1:6:2] += pulse[:, None]
+                expected[1:, 7] += np.diff(pulse) * 6.4
+                np.testing.assert_array_equal(augmented, expected)
+
 
 class OnlineTTATests(unittest.TestCase):
+    def test_three_scale_tta_perturbs_only_qdc_pairs(self):
+        captured = []
+
+        class PerturbationProbe(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.bias = torch.nn.Parameter(torch.zeros(2))
+
+            def get_tta_parameters(self):
+                return [self.bias]
+
+            def forward(self, features):
+                captured.append(features.detach().clone())
+                return features[..., :2] + self.bias, {}
+
+        features = np.full((16, 14), 0.1, dtype=np.float32)
+        record = replace(synthetic_record(features), n_qdc_scales=3)
+        predict_stream_online_tta(PerturbationProbe(), record, CPU, warmup_chunks=0)
+        self.assertEqual(len(captured), 3)
+        clean, perturbed = captured[1:]
+        delta = perturbed - clean
+        self.assertGreater(delta[..., :2].abs().max().item(), 0.0)
+        torch.testing.assert_close(delta[..., 2:4], 0.45 * delta[..., :2], atol=1e-7, rtol=0)
+        torch.testing.assert_close(delta[..., 4:6], 0.15 * delta[..., :2], atol=1e-7, rtol=0)
+        torch.testing.assert_close(perturbed[..., 6:], clean[..., 6:], atol=0, rtol=0)
+
     def test_source_moments_use_only_low_velocity_and_ignore_labels(self):
         class FeatureProbe(torch.nn.Module):
             def forward(self, features):
@@ -226,26 +388,29 @@ class OnlineTTATests(unittest.TestCase):
 
 
 class CLIReplayTests(unittest.TestCase):
+    def tiny_loso_args(self, root):
+        data_root = root / "Dataset_Stationary"
+        raw_index = np.arange(513)
+        target = np.vstack([np.sin((raw_index // 64) * 0.8), np.cos((raw_index // 64) * 0.8)]) * 7
+        control = np.where(raw_index % 128 < 96, 1, 3)
+        control[-1] = 30
+        for subject in range(1, 4):
+            rng = np.random.default_rng(subject)
+            eog = rng.normal(0, 8, (4, len(raw_index)))
+            eog[[0, 3]] += 45 * np.vstack([np.cos(raw_index / 44), np.sin(raw_index / 44)])
+            write_subject(data_root / f"S{subject}", eog, target, control)
+
+        return [
+            "--data_root", str(data_root), "--model", "fs_mamba_v2", "--device", "cpu",
+            "--force_pytorch", "--downsample", "4", "--d_model", "16", "--d_state", "4",
+            "--n_layers", "1", "--epochs", "1", "--batch_size", "4", "--win_sec", "0.5",
+            "--stride_sec", "0.5", "--tta_chunk_sec", "0.5", "--warmup_chunks", "1",
+        ]
+
     def test_stat_and_full_replay_share_source_checkpoints(self):
         with TemporaryDirectory() as temporary:
             root = Path(temporary)
-            data_root = root / "Dataset_Stationary"
-            raw_index = np.arange(513)
-            target = np.vstack([np.sin((raw_index // 64) * 0.8), np.cos((raw_index // 64) * 0.8)]) * 7
-            control = np.where(raw_index % 128 < 96, 1, 3)
-            control[-1] = 30
-            for subject in range(1, 4):
-                rng = np.random.default_rng(subject)
-                eog = rng.normal(0, 8, (4, len(raw_index)))
-                eog[[0, 3]] += 45 * np.vstack([np.cos(raw_index / 44), np.sin(raw_index / 44)])
-                write_subject(data_root / f"S{subject}", eog, target, control)
-
-            base_args = [
-                "--data_root", str(data_root), "--model", "fs_mamba_v2", "--device", "cpu",
-                "--force_pytorch", "--downsample", "4", "--d_model", "16", "--d_state", "4",
-                "--n_layers", "1", "--epochs", "1", "--batch_size", "4", "--win_sec", "0.5",
-                "--stride_sec", "0.5", "--tta_chunk_sec", "0.5", "--warmup_chunks", "1",
-            ]
+            base_args = self.tiny_loso_args(root)
             checkpoint_dir = root / "source"
             stat_dir = root / "stat"
             full_dir = root / "full"
@@ -254,22 +419,26 @@ class CLIReplayTests(unittest.TestCase):
 
             checkpoint_names = [f"fs_mamba_v2_fold-S{subject}.pt" for subject in range(1, 4)]
             checkpoints_before = {name: (checkpoint_dir / name).read_bytes() for name in checkpoint_names}
-            source_manifest = json.loads((checkpoint_dir / "manifest.json").read_text())
+            source_manifest_path = checkpoint_dir / "manifest.json"
+            source_manifest = json.loads(source_manifest_path.read_text())
+            self.assertEqual(source_manifest["config"].pop("frontend"), "hpf")
+            source_manifest_path.write_text(json.dumps(source_manifest))
 
-            for mode, directory, scale_args in (
-                ("stat", stat_dir, []),
+            for mode, directory, extra_args in (
+                ("stat", stat_dir, ["--frontend", "hpf"]),
                 ("full", full_dir, []),
                 ("none", fixed_dir, ["--eval_scale_mode", "fixed"]),
             ):
                 self.run_cli(
                     base_args, "--tta_mode", mode, "--save_dir", str(directory),
-                    "--eval_only", "--ckpt_dir", str(checkpoint_dir), *scale_args,
+                    "--eval_only", "--ckpt_dir", str(checkpoint_dir), *extra_args,
                 )
                 manifest = json.loads((directory / "manifest.json").read_text())
                 self.assertTrue(manifest["complete"])
                 self.assertEqual(manifest["replay_of"], str(checkpoint_dir.resolve()))
+                self.assertEqual(manifest["config"]["frontend"], "hpf")
                 self.assertEqual(manifest["source_scale_mode"], "adaptive")
-                self.assertEqual(manifest["eval_scale_mode"], "fixed" if scale_args else "adaptive")
+                self.assertEqual(manifest["eval_scale_mode"], "fixed" if mode == "none" else "adaptive")
                 for sid, fold in source_manifest["folds"].items():
                     replay_fold = manifest["folds"][sid]
                     self.assertEqual(replay_fold["checkpoint"]["sha256"], fold["checkpoint"]["sha256"])
@@ -298,7 +467,48 @@ class CLIReplayTests(unittest.TestCase):
             for filename, data in checkpoints_before.items():
                 self.assertEqual((checkpoint_dir / filename).read_bytes(), data)
 
-    def run_cli(self, base_args, *extra_args):
+            source_manifest["config"]["frontend"] = "dso_8ch"
+            source_manifest_path.write_text(json.dumps(source_manifest))
+            error = self.run_cli(
+                base_args, "--tta_mode", "stat", "--eval_only", "--ckpt_dir", str(checkpoint_dir),
+                "--save_dir", str(root / "mismatched"), expected_status=2,
+            )
+            self.assertIn("Replay arguments differ from the source training run: frontend", error)
+
+    def test_dso_eight_channel_replay_checks_resolved_recipe(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base_args = self.tiny_loso_args(root)
+            stat_dir = root / "dso_stat"
+            full_dir = root / "dso_full"
+            recipe = ["--frontend", "dso_8ch", "--dso_f_slow", "0.003", "--dso_f_fast", "0.04"]
+            self.run_cli(base_args, *recipe, "--dso_theta", "2.5", "--tta_mode", "stat", "--save_dir", str(stat_dir))
+            stat = json.loads((stat_dir / "manifest.json").read_text())
+            self.assertEqual(stat["dso_settings"], {"leak_frequencies_hz": [0.003, 0.012, 0.04], "theta": 2.5})
+            self.assertEqual(stat["metrics_csv"], "loso_fs_mamba_v2_tta-stat_dso_8ch.csv")
+            self.assertTrue((stat_dir / stat["metrics_csv"]).is_file())
+
+            replay = ["--tta_mode", "full", "--eval_only", "--ckpt_dir", str(stat_dir)]
+            self.run_cli(base_args, *recipe, "--dso_theta", "2.5", *replay, "--save_dir", str(full_dir))
+            full = json.loads((full_dir / "manifest.json").read_text())
+            self.assertEqual(full["dso_settings"], stat["dso_settings"])
+            self.assertEqual(full["metrics_csv"], "loso_fs_mamba_v2_tta-full_dso_8ch.csv")
+            for sid, metadata in full["folds"].items():
+                with (
+                    np.load(full_dir / metadata["predictions"]) as adapted,
+                    np.load(stat_dir / stat["folds"][sid]["predictions"]) as original,
+                ):
+                    self.assertEqual(metadata["checkpoint"]["sha256"], stat["folds"][sid]["checkpoint"]["sha256"])
+                    np.testing.assert_array_equal(adapted["pred"][:64], original["pred"][:64])
+                    self.assertTrue(np.isfinite(adapted["pred"]).all())
+
+            error = self.run_cli(
+                base_args, *recipe, "--dso_theta", "3.5", *replay,
+                "--save_dir", str(root / "wrong_recipe"), expected_status=2,
+            )
+            self.assertIn("Replay DSO settings differ from the source training run", error)
+
+    def run_cli(self, base_args, *extra_args, expected_status=0):
         env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
         run = subprocess.run(
             [sys.executable, "train_loso.py", *base_args, *extra_args],
@@ -309,4 +519,5 @@ class CLIReplayTests(unittest.TestCase):
             text=True,
             timeout=90,
         )
-        self.assertEqual(run.returncode, 0, run.stdout)
+        self.assertEqual(run.returncode, expected_status, run.stdout)
+        return run.stdout

@@ -8,6 +8,7 @@ import hashlib
 import json
 import subprocess
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
@@ -18,7 +19,14 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader
 
-from data.dataset import EOGWindowDataset, SubjectRecord, load_all_subjects
+from data.dataset import (
+    FRONTEND_MODES,
+    QDC_DRIFT_GAINS,
+    EOGWindowDataset,
+    SubjectRecord,
+    load_all_subjects,
+    resolve_dso_settings,
+)
 from models.fs_mamba_v1 import FSMambaV1
 from models.fs_mamba_v2 import FSMambaV2
 from models.mamba_v0 import MambaV0
@@ -50,7 +58,9 @@ def from_canonical_angle(deg: np.ndarray, dist_m: float, ref_dist_m: float = REF
     return np.rad2deg(np.arctan(np.tan(rad) * (ref_dist_m / dist_m))).astype(np.float32)
 
 
-def build_model(args: argparse.Namespace, in_channels: int) -> nn.Module:
+def build_model(
+    args: argparse.Namespace, in_channels: int, *, vel_slice: Optional[Tuple[int, int]] = None
+) -> nn.Module:
     if args.model == "mamba_v0":
         return MambaV0(
             in_channels=in_channels,
@@ -78,6 +88,7 @@ def build_model(args: argparse.Namespace, in_channels: int) -> nn.Module:
             dropout=args.dropout,
             force_pytorch=args.force_pytorch,
             drift_subtraction=not getattr(args, "no_drift_subtraction", False),
+            vel_slice=vel_slice,
         )
     raise ValueError(f"Unknown model: {args.model}")
 
@@ -184,16 +195,15 @@ def compute_metrics(
     return out
 
 
-def velocity_magnitude(x: torch.Tensor) -> torch.Tensor:
-    if x.shape[-1] >= 6:
-        return torch.linalg.vector_norm(x[..., 4:6], dim=-1)
-    if x.shape[-1] >= 4:
-        return torch.linalg.vector_norm(x[..., 2:4], dim=-1)
-    return torch.zeros_like(x[..., 0])
+def velocity_magnitude(x: torch.Tensor, vel_slice: Optional[Tuple[int, int]]) -> torch.Tensor:
+    if vel_slice is None:
+        return torch.zeros_like(x[..., 0])
+    start, stop = vel_slice
+    return torch.linalg.vector_norm(x[..., start:stop], dim=-1)
 
 
-def calm_frames(x: torch.Tensor) -> torch.Tensor:
-    return velocity_magnitude(x) < CALM_SPEED
+def calm_frames(x: torch.Tensor, vel_slice: Optional[Tuple[int, int]]) -> torch.Tensor:
+    return velocity_magnitude(x, vel_slice) < CALM_SPEED
 
 
 def frames_per_chunk(seconds: float, fs: float) -> int:
@@ -218,6 +228,7 @@ def collect_source_feature_stats(
     count = 0
 
     for rec in train_records:
+        vel_slice = rec.vel_slice
         x_full = torch.from_numpy(rec.features).unsqueeze(0).to(device)
         chunk_len = frames_per_chunk(chunk_sec, rec.fs)
         n = x_full.shape[1]
@@ -226,7 +237,7 @@ def collect_source_feature_stats(
             if end - start < MIN_TTA_FRAMES:
                 continue
             x_chunk = x_full[:, start:end]
-            mask = calm_frames(x_chunk)[0]
+            mask = calm_frames(x_chunk, vel_slice)[0]
             if mask.sum().item() < MIN_CALM_FRAMES:
                 continue
             _, aux = model(x_chunk)
@@ -320,6 +331,8 @@ def predict_stream_online_tta(
         src_mean, src_std = (stat.detach().to(device) for stat in source_stats)
     run_mean = src_mean
     run_var = src_std.square() if src_std is not None else None
+    vel_slice = rec.vel_slice
+    drift_gains = QDC_DRIFT_GAINS[rec.n_qdc_scales]
 
     x_full = torch.from_numpy(rec.features).unsqueeze(0).to(device)
     chunk_len = frames_per_chunk(chunk_sec, rec.fs)
@@ -340,7 +353,7 @@ def predict_stream_online_tta(
         if length < MIN_TTA_FRAMES:
             continue
 
-        vel_mag = velocity_magnitude(x_chunk)
+        vel_mag = velocity_magnitude(x_chunk, vel_slice)
         calm_mask = vel_mag[0] < CALM_SPEED
         align_moments = src_mean is not None and calm_mask.sum().item() >= MIN_CALM_FRAMES
         mom_alpha = max(1.0 / (step_idx + 5), 0.03)
@@ -363,9 +376,9 @@ def predict_stream_online_tta(
             offset, slope = torch.randn(2, 1, 1, 2, generator=perturb_rng, device="cpu").to(device) * 0.15
             pert = offset + slope * t_lin
             x_pert = x_chunk.clone()
-            x_pert[:, :, 0:2] += pert
-            if x_chunk.shape[-1] >= 4:
-                x_pert[:, :, 2:4] += 0.35 * pert
+            for pair, gain in enumerate(drift_gains):
+                first = 2 * pair
+                x_pert[..., first:first + 2] += gain * pert
             p_orig, aux_orig = adapted(x_chunk)
             p_pert, _ = adapted(x_pert)
 
@@ -412,21 +425,7 @@ def predict_stream_online_tta(
 
 
 def _with_canonical_targets(records: List[SubjectRecord]) -> List[SubjectRecord]:
-    out = []
-    for r in records:
-        out.append(
-            SubjectRecord(
-                subject_id=r.subject_id,
-                features=r.features,
-                targets=to_canonical_angle(r.targets, r.dist_screen),
-                control_signal=r.control_signal,
-                steady_mask=r.steady_mask,
-                fs=r.fs,
-                pd=r.pd,
-                dist_screen=r.dist_screen,
-            )
-        )
-    return out
+    return [replace(r, targets=to_canonical_angle(r.targets, r.dist_screen)) for r in records]
 
 
 def train_one_fold(
@@ -436,7 +435,7 @@ def train_one_fold(
     device: torch.device,
 ) -> nn.Module:
     in_channels = train_records[0].features.shape[-1]
-    model = build_model(args, in_channels).to(device)
+    model = build_model(args, in_channels, vel_slice=train_records[0].vel_slice).to(device)
     lambda_drift = getattr(args, "lambda_drift", 0.1)
     val_chunk_sec = getattr(args, "tta_chunk_sec", TTA_CHUNK_SEC)
     use_ema = args.ema_decay > 0.0
@@ -546,7 +545,10 @@ def code_identity() -> dict:
         ).strip()
     except (OSError, subprocess.CalledProcessError):
         commit = None
-    files = ("train_loso.py", "data/dataset.py", "models/mamba_v0.py", "models/fs_mamba_v1.py", "models/fs_mamba_v2.py")
+    files = (
+        "train_loso.py", "data/dataset.py", "data/dso.py",
+        "models/mamba_v0.py", "models/fs_mamba_v1.py", "models/fs_mamba_v2.py",
+    )
     return {"git_commit": commit, "sha256": {name: sha256_file(root / name) for name in files}}
 
 
@@ -554,6 +556,10 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="EOG Continuous Gaze Estimation - LOSO & Causal Online TTA")
     parser.add_argument("--data_root", type=str, required=True, help="Path to Dataset_Stationary or Dataset_NonStationary")
     parser.add_argument("--model", type=str, default="fs_mamba_v2", choices=["mamba_v0", "fs_mamba_v1", "fs_mamba_v2"])
+    parser.add_argument("--frontend", choices=FRONTEND_MODES, default="hpf", help="Causal EOG frontend")
+    parser.add_argument("--dso_f_slow", type=float, help="Override the slowest DSO leak frequency (Hz)")
+    parser.add_argument("--dso_f_fast", type=float, help="Override the fastest DSO leak frequency (Hz)")
+    parser.add_argument("--dso_theta", type=float, help="Override the DSO velocity-gate threshold multiplier")
     parser.add_argument("--tta_mode", type=str, default="full", choices=["none", "stat", "full"])
     parser.add_argument("--scale_mode", choices=SCALE_MODES, help="Input scale for source training and validation")
     parser.add_argument("--eval_scale_mode", choices=SCALE_MODES, help="Override scaling for the test stream only")
@@ -591,6 +597,16 @@ def main() -> None:
     parser.add_argument("--ckpt_dir", type=Path, help="Training run directory containing checkpoints and manifest.json")
     args = parser.parse_args()
 
+    try:
+        dso_settings = resolve_dso_settings(args.frontend, args.dso_f_slow, args.dso_f_fast, args.dso_theta)
+    except ValueError as error:
+        parser.error(str(error))
+    dso_config = None
+    if dso_settings is not None:
+        frequencies, theta = dso_settings
+        args.dso_f_slow, args.dso_f_fast, args.dso_theta = frequencies[0], frequencies[-1], theta
+        dso_config = {"leak_frequencies_hz": list(frequencies), "theta": theta}
+
     if args.eval_only != (args.ckpt_dir is not None):
         parser.error("--eval_only and --ckpt_dir must be used together.")
     if (
@@ -617,13 +633,16 @@ def main() -> None:
         if source_manifest.get("format_version") != 1 or not source_manifest.get("complete") or source_manifest.get("replay_of"):
             parser.error("--ckpt_dir must refer to a completed training run.")
         source_config = source_manifest["config"]
+        source_config = {**source_config, "frontend": source_config.get("frontend", "hpf")}
         replay_keys = (
-            "model", "d_model", "n_layers", "d_state", "dropout", "num_val", "downsample", "rt_ms",
+            "model", "frontend", "d_model", "n_layers", "d_state", "dropout", "num_val", "downsample", "rt_ms",
             "use_head_pose", "no_blink_suppress", "geom_norm", "no_drift_subtraction",
         )
         mismatches = [key for key in replay_keys if source_config[key] != getattr(args, key)]
         if mismatches:
             parser.error(f"Replay arguments differ from the source training run: {', '.join(mismatches)}.")
+        if source_manifest.get("dso_settings") != dso_config:
+            parser.error("Replay DSO settings differ from the source training run.")
         if args.scale_mode is not None and args.scale_mode != source_manifest["source_scale_mode"]:
             parser.error("Source scaling is fixed by the checkpoint. Use --eval_scale_mode for a test-only override.")
 
@@ -636,7 +655,7 @@ def main() -> None:
     device = torch.device(device_name)
     args.force_pytorch = args.force_pytorch or device.type != "cuda"
     set_seed(args.seed)
-    print(f"Loading {args.data_root} | Source scale={source_scale_mode} | Test scale={eval_scale_mode}", flush=True)
+    print(f"Loading {args.data_root} | Frontend={args.frontend} | Source scale={source_scale_mode} | Test scale={eval_scale_mode}", flush=True)
     data_options = dict(
         data_root=args.data_root,
         downsample=args.downsample,
@@ -644,6 +663,10 @@ def main() -> None:
         use_head_pose=args.use_head_pose,
         blink_suppress=not args.no_blink_suppress,
         rt_ms=args.rt_ms,
+        frontend=args.frontend,
+        dso_f_slow=args.dso_f_slow,
+        dso_f_fast=args.dso_f_fast,
+        dso_theta=args.dso_theta,
     )
     records = load_all_subjects(**data_options, scale_mode=source_scale_mode)
     test_records = records if eval_scale_mode == source_scale_mode else load_all_subjects(**data_options, scale_mode=eval_scale_mode)
@@ -651,13 +674,14 @@ def main() -> None:
     if len(subject_ids) < 3:
         parser.error("LOSO with held-out validation requires at least three subjects.")
     in_ch = records[subject_ids[0]].features.shape[-1]
+    vel_slice = records[subject_ids[0]].vel_slice
     if any(rec.features.shape[-1] != in_ch for rec in records.values()):
         parser.error("Subject feature widths differ. Check that requested head-pose files are present.")
     dataset_sha256 = data_checksums(Path(args.data_root), subject_ids, args.use_head_pose)
     if source_manifest is not None and dataset_sha256 != source_manifest["dataset_sha256"]:
         parser.error("Replay data do not match the source run's subject files.")
 
-    probe = build_model(args, in_ch)
+    probe = build_model(args, in_ch, vel_slice=vel_slice)
     n_params = sum(p.numel() for p in probe.parameters())
     backend = probe.backend_name
     print(
@@ -671,7 +695,8 @@ def main() -> None:
     rows = []
     geom_tag = "_geom" if args.geom_norm else ""
     mask_tag = "_nomask" if args.no_mask_aug else ""
-    csv_path = save_dir / f"loso_{args.model}_tta-{args.tta_mode}{geom_tag}{mask_tag}.csv"
+    frontend_tag = "" if args.frontend == "hpf" else f"_{args.frontend}"
+    csv_path = save_dir / f"loso_{args.model}_tta-{args.tta_mode}{geom_tag}{mask_tag}{frontend_tag}.csv"
     manifest_path = save_dir / "manifest.json"
     manifest = {
         "format_version": 1,
@@ -686,6 +711,7 @@ def main() -> None:
         "params": n_params,
         "source_scale_mode": source_scale_mode,
         "eval_scale_mode": eval_scale_mode,
+        "dso_settings": dso_config,
         "metrics_csv": csv_path.name,
         "folds": {},
     }
@@ -720,7 +746,7 @@ def main() -> None:
             ckpt_path = ckpt_dir / checkpoint["file"]
             if sha256_file(ckpt_path) != checkpoint["sha256"]:
                 raise RuntimeError(f"Checkpoint checksum differs for {test_sid}: {ckpt_path}")
-            model = build_model(args, in_ch).to(device)
+            model = build_model(args, in_ch, vel_slice=vel_slice).to(device)
             model.load_state_dict(torch.load(ckpt_path, map_location=device, weights_only=True))
         else:
             set_seed(fold_seed)
@@ -816,7 +842,7 @@ def main() -> None:
         "steady_v_mae", "steady_v_rmse", "steady_v_cc", "steady_v_r2",
         "steady_2d_mae", "steady_2d_rmse", "steady_2d_r2",
         "seg1_2d_rmse", "seg2_2d_rmse", "seg3_2d_rmse", "seg4_2d_rmse",
-        "nonblink_h_rmse", "nonblink_v_rmse",
+        "nonblink_h_rmse", "nonblink_v_rmse", "nonblink_2d_rmse",
         "all_h_rmse", "all_v_rmse",
         "all_2d_mae", "all_2d_rmse", "all_2d_r2", "ms_per_frame",
     ]:

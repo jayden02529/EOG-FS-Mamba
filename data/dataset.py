@@ -1,17 +1,4 @@
-"""Data loading and strictly causal preprocessing for University of Malta EOG datasets.
-
-Module 1 + Module 3 Pipeline (strictly causal, zero future lookahead):
-  1. Bipolar channels: HEOG = E4 - E3, VEOG = E1 - E2.
-  2. Causal 2nd-order Butterworth 15 Hz low-pass + downsampling (256 Hz -> 64 Hz).
-  3. Dual-timescale 2nd-order causal Butterworth high-pass (lfilter_zi steady-state init):
-       - Slow quasi-DC (0.01 Hz): preserves sustained fixation plateaus.
-       - Fast quasi-DC (0.03 Hz): eliminates strong electrode polarization ramp drift (S5/S9).
-  4. Zero-delay soft blink compression + Variable-Step Cold-Start Huber causal online
-     scale normalization (fast 5-10s lock-in, then 60s steady tracking).
-  5. Causal first-order velocity stream (drift-immune).
-  6. Physics-aware training perturbation masks (temporal span mask, sub-band dropout,
-     synthetic VEOG blink spike injection).
-"""
+"""Causal HPF and DSO feature extraction for University of Malta EOG recordings."""
 
 from __future__ import annotations
 
@@ -26,16 +13,59 @@ import torch
 from torch.utils.data import Dataset
 
 
+FRONTEND_MODES = ("hpf", "dso_6ch", "dso_8ch")
+DSO_FREQUENCIES_HZ = {"dso_6ch": (0.008, 0.025), "dso_8ch": (0.004, 0.012, 0.035)}
+DSO_DEFAULT_THETA = 3.5
+QDC_DRIFT_GAINS = {1: (1.0,), 2: (1.0, 0.35), 3: (1.0, 0.45, 0.15)}
+
+
+def resolve_dso_settings(
+    frontend: str,
+    dso_f_slow: Optional[float] = None,
+    dso_f_fast: Optional[float] = None,
+    dso_theta: Optional[float] = None,
+) -> Optional[Tuple[Tuple[float, ...], float]]:
+    """Resolve DSO frequencies and gate threshold; HPF has no DSO settings."""
+    if frontend not in FRONTEND_MODES:
+        raise ValueError(f"Unknown frontend {frontend!r}; expected {', '.join(FRONTEND_MODES)}.")
+    if frontend == "hpf":
+        if any(value is not None for value in (dso_f_slow, dso_f_fast, dso_theta)):
+            raise ValueError("DSO settings require a DSO frontend.")
+        return None
+
+    defaults = DSO_FREQUENCIES_HZ[frontend]
+    frequencies = (
+        defaults[0] if dso_f_slow is None else dso_f_slow,
+        *defaults[1:-1],
+        defaults[-1] if dso_f_fast is None else dso_f_fast,
+    )
+    theta = DSO_DEFAULT_THETA if dso_theta is None else dso_theta
+    if not all(np.isfinite(value) and value > 0.0 for value in (*frequencies, theta)):
+        raise ValueError("DSO frequencies and theta must be finite and positive.")
+    if any(slow >= fast for slow, fast in zip(frequencies, frequencies[1:])):
+        raise ValueError("DSO frequencies must be strictly increasing.")
+    return frequencies, theta
+
+
 @dataclass
 class SubjectRecord:
     subject_id: str
-    features: np.ndarray        # (N, C) float32: [qdc_slow(2), qdc_fast(2), vel(2), (head_pose(6))]
+    features: np.ndarray        # (N, C) float32: [QDC H/V pairs, velocity H/V, optional head pose]
     targets: np.ndarray         # (N, 2) float32, [horizontal_deg, vertical_deg]
     control_signal: np.ndarray  # (N,) int64, 1=saccade1, 2=saccade2, 3=blink
     steady_mask: np.ndarray     # (N,) bool, True when >= rt_ms after any target jump
     fs: float
     pd: float
     dist_screen: float
+    n_qdc_scales: int = 2
+    use_velocity: bool = True
+
+    @property
+    def vel_slice(self) -> Optional[Tuple[int, int]]:
+        first = 2 * self.n_qdc_scales
+        if self.use_velocity and self.features.shape[-1] >= first + 2:
+            return first, first + 2
+        return None
 
 
 def _extract_first_var(mat_dict: dict) -> np.ndarray:
@@ -134,6 +164,10 @@ def load_subject_record(
     rt_ms: float = 250.0,
     *,
     scale_mode: Optional[str] = None,
+    frontend: str = "hpf",
+    dso_f_slow: Optional[float] = None,
+    dso_f_fast: Optional[float] = None,
+    dso_theta: Optional[float] = None,
 ) -> SubjectRecord:
     """Load and causally preprocess a University of Malta EOG subject.
 
@@ -141,6 +175,7 @@ def load_subject_record(
     division by 150, fixed-step Huber EMA (fixed_ema), and variable-step Huber EMA
     (adaptive).
     """
+    dso_settings = resolve_dso_settings(frontend, dso_f_slow, dso_f_fast, dso_theta)
     if scale_mode is None:
         scale_mode = "adaptive" if online_scale_norm else "fixed"
     elif scale_mode not in ("fixed", "fixed_ema", "adaptive"):
@@ -171,26 +206,32 @@ def load_subject_record(
         targets = targets[::downsample]
         cs = cs[::downsample]
 
-    qdc_slow = causal_highpass_butter(bipolar, fs=fs, cutoff_hz=hp_slow_hz, order=2)
-    qdc_fast = causal_highpass_butter(bipolar, fs=fs, cutoff_hz=hp_fast_hz, order=2)
+    if dso_settings is None:
+        qdc = [
+            causal_highpass_butter(bipolar, fs=fs, cutoff_hz=cutoff, order=2)
+            for cutoff in (hp_slow_hz, hp_fast_hz)
+        ]
+        scale_huber = causal_online_scale_norm_huber
+    else:
+        from data.dso import causal_online_scale_huber, velocity_gated_dso
+
+        frequencies, theta = dso_settings
+        qdc = [velocity_gated_dso(bipolar, fs, frequency, theta) for frequency in frequencies]
+        scale_huber = causal_online_scale_huber
 
     if scale_mode == "fixed":
-        qdc_slow_norm = qdc_slow / 150.0
-        qdc_fast_norm = qdc_fast / 150.0
+        feat_list = [stream / 150.0 for stream in qdc]
     else:
         variable_step = scale_mode == "adaptive"
-        qdc_slow_norm = causal_online_scale_norm_huber(qdc_slow, fs=fs, variable_step=variable_step)
-        qdc_fast_norm = causal_online_scale_norm_huber(qdc_fast, fs=fs, variable_step=variable_step)
+        feat_list = [scale_huber(stream, fs=fs, variable_step=variable_step) for stream in qdc]
 
     if blink_suppress:
-        qdc_slow_norm = soft_blink_compress(qdc_slow_norm, limit=6.0)
-        qdc_fast_norm = soft_blink_compress(qdc_fast_norm, limit=6.0)
-
-    feat_list = [qdc_slow_norm, qdc_fast_norm]
+        feat_list = [soft_blink_compress(stream, limit=6.0) for stream in feat_list]
 
     if use_velocity:
-        vel = np.zeros_like(qdc_fast_norm)
-        vel[1:] = (qdc_fast_norm[1:] - qdc_fast_norm[:-1]) * (fs / 10.0)
+        qdc_fast = feat_list[-1]
+        vel = np.zeros_like(qdc_fast)
+        vel[1:] = (qdc_fast[1:] - qdc_fast[:-1]) * (fs / 10.0)
         vel = np.clip(vel, -10.0, 10.0)
         feat_list.append(vel)
 
@@ -217,6 +258,8 @@ def load_subject_record(
         fs=fs,
         pd=pd_val,
         dist_screen=dist_val,
+        n_qdc_scales=len(qdc),
+        use_velocity=use_velocity,
     )
 
 
@@ -233,6 +276,10 @@ def load_all_subjects(
     rt_ms: float = 250.0,
     *,
     scale_mode: Optional[str] = None,
+    frontend: str = "hpf",
+    dso_f_slow: Optional[float] = None,
+    dso_f_fast: Optional[float] = None,
+    dso_theta: Optional[float] = None,
 ) -> Dict[str, SubjectRecord]:
     """Load all subject folders (S1, S2, ...) sorted numerically."""
     subj_dirs = sorted(
@@ -257,6 +304,10 @@ def load_all_subjects(
             blink_suppress=blink_suppress,
             rt_ms=rt_ms,
             scale_mode=scale_mode,
+            frontend=frontend,
+            dso_f_slow=dso_f_slow,
+            dso_f_fast=dso_f_fast,
+            dso_theta=dso_theta,
         )
     return records
 
@@ -291,31 +342,35 @@ class EOGWindowDataset(Dataset):
     def __len__(self) -> int:
         return len(self.samples)
 
-    def _apply_augmentation(self, x: np.ndarray, fs: float) -> Tuple[np.ndarray, np.ndarray]:
+    def _apply_augmentation(
+        self, x: np.ndarray, fs: float, *, n_qdc_scales: int = 2, use_velocity: bool = True
+    ) -> Tuple[np.ndarray, np.ndarray]:
         """Inject synthetic drift, electrode rotation, and 3 EOG physics-aware perturbation masks."""
         L, C = x.shape
         x_aug = x.copy()
         t = np.linspace(0.0, 1.0, L, dtype=np.float32)[:, None]
+        qdc_pairs = [slice(start, start + 2) for start in range(0, 2 * min(n_qdc_scales, C // 2), 2)]
+        velocity_start = 2 * n_qdc_scales
+        has_velocity = use_velocity and C >= velocity_start + 2
 
         # 1. Small-angle electrode crosstalk rotation across all EOG H/V pairs
         theta = np.deg2rad(np.random.uniform(-self.rot_deg, self.rot_deg))
         c_t, s_t = np.cos(theta), np.sin(theta)
         rot = np.array([[c_t, -s_t], [s_t, c_t]], dtype=np.float32)
-        x_aug[:, 0:2] = x_aug[:, 0:2] @ rot.T
-        if C >= 4:
-            x_aug[:, 2:4] = x_aug[:, 2:4] @ rot.T
-        if C >= 6:
-            x_aug[:, 4:6] = x_aug[:, 4:6] @ rot.T
+        for pair in qdc_pairs:
+            x_aug[:, pair] = x_aug[:, pair] @ rot.T
+        if has_velocity:
+            vel = slice(velocity_start, velocity_start + 2)
+            x_aug[:, vel] = x_aug[:, vel] @ rot.T
 
-        # 2. Synthetic slow baseline drift (stronger on 0.01 Hz slow stream, attenuated on 0.03 Hz fast stream)
+        # 2. Synthetic slow baseline drift, attenuated in faster QDC streams.
         offset = np.random.normal(0.0, self.drift_std, size=(1, 2)).astype(np.float32)
         slope = np.random.normal(0.0, self.drift_std, size=(1, 2)).astype(np.float32)
         amp = np.random.normal(0.0, self.drift_std * 0.5, size=(1, 2)).astype(np.float32)
         phase = np.random.uniform(0.0, 2.0 * np.pi, size=(1, 2)).astype(np.float32)
         syn_drift = offset + slope * t + amp * np.sin(np.pi * t + phase)
-        x_aug[:, 0:2] = x_aug[:, 0:2] + syn_drift
-        if C >= 4:
-            x_aug[:, 2:4] = x_aug[:, 2:4] + 0.35 * syn_drift
+        for pair, gain in zip(qdc_pairs, QDC_DRIFT_GAINS[n_qdc_scales]):
+            x_aug[:, pair] += gain * syn_drift
 
         # 3. Physics-aware perturbation masks (optional, toggleable via --no_mask_aug)
         if self.mask_aug:
@@ -328,12 +383,10 @@ class EOGWindowDataset(Dataset):
                         s0 = np.random.randint(0, L - span_len)
                         x_aug[s0 : s0 + span_len, :] = np.random.normal(0.0, 0.05, size=(span_len, C)).astype(np.float32)
 
-            # (b) Dual-scale sub-band dropout (15% prob): masks either 0.01 Hz slow OR 0.03 Hz fast pair
-            if C >= 4 and np.random.rand() < 0.15:
-                if np.random.rand() < 0.5:
-                    x_aug[:, 0:2] = 0.0
-                else:
-                    x_aug[:, 2:4] = 0.0
+            # (b) Sub-band dropout masks one QDC pair. Keep the two-scale RNG sequence.
+            if len(qdc_pairs) >= 2 and np.random.rand() < 0.15:
+                pair = qdc_pairs[int(np.random.rand() * len(qdc_pairs))]
+                x_aug[:, pair] = 0.0
 
             # (c) Synthetic VEOG blink spike injection (0.15-0.25s Gaussian pulse on vertical EOG)
             if np.random.rand() < 0.30:
@@ -343,13 +396,14 @@ class EOGWindowDataset(Dataset):
                 idx = np.arange(L, dtype=np.float32)
                 blink_amp = float(np.random.uniform(1.5, 4.0) * np.random.choice([-1.0, 1.0]))
                 pulse = blink_amp * np.exp(-0.5 * ((idx - center) / sigma) ** 2)
-                x_aug[:, 1] = np.clip(x_aug[:, 1] + pulse, -6.0, 6.0)
-                if C >= 4:
-                    x_aug[:, 3] = np.clip(x_aug[:, 3] + pulse, -6.0, 6.0)
-                if C >= 6:
+                for pair in qdc_pairs:
+                    vertical = pair.start + 1
+                    x_aug[:, vertical] = np.clip(x_aug[:, vertical] + pulse, -6.0, 6.0)
+                if has_velocity:
                     dpulse = np.zeros_like(pulse)
                     dpulse[1:] = (pulse[1:] - pulse[:-1]) * (fs / 10.0)
-                    x_aug[:, 5] = np.clip(x_aug[:, 5] + dpulse, -10.0, 10.0)
+                    vertical_velocity = velocity_start + 1
+                    x_aug[:, vertical_velocity] = np.clip(x_aug[:, vertical_velocity] + dpulse, -10.0, 10.0)
 
         return x_aug, syn_drift
 
@@ -362,7 +416,9 @@ class EOGWindowDataset(Dataset):
         steady = rec.steady_mask[start:end].astype(np.float32)
 
         if self.augment:
-            x, syn_drift = self._apply_augmentation(x, rec.fs)
+            x, syn_drift = self._apply_augmentation(
+                x, rec.fs, n_qdc_scales=rec.n_qdc_scales, use_velocity=rec.use_velocity
+            )
         else:
             syn_drift = np.zeros((len(y), 2), dtype=np.float32)
 

@@ -15,7 +15,7 @@ Design:
 
 from __future__ import annotations
 
-from typing import Dict, Tuple
+from typing import Dict, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -39,18 +39,26 @@ class FSMambaV2(nn.Module):
         force_pytorch: bool = False,
         *,
         drift_subtraction: bool = True,
+        vel_slice: Optional[Tuple[int, int]] = None,
     ):
         super().__init__()
         self.in_channels = in_channels
         self.drift_subtraction = drift_subtraction
 
-        # Velocity slice in standard 6-channel EOG layout: [qdc_slow(0:2), qdc_fast(2:4), vel(4:6)]
-        if in_channels >= 6:
-            self.vel_slice = (4, 6)
-        elif in_channels >= 4:
-            self.vel_slice = (2, 4)
-        else:
-            self.vel_slice = None
+        if vel_slice is None:
+            # Direct callers with legacy layouts can continue to omit the slice.
+            if in_channels >= 6:
+                vel_slice = (4, 6)
+            elif in_channels >= 4:
+                vel_slice = (2, 4)
+        elif not (
+            len(vel_slice) == 2
+            and all(isinstance(index, int) for index in vel_slice)
+            and 0 <= vel_slice[0] < vel_slice[1] <= in_channels
+            and vel_slice[1] - vel_slice[0] == 2
+        ):
+            raise ValueError("vel_slice must select exactly two velocity channels within in_channels")
+        self.vel_slice = vel_slice
 
         # Fast branch: multi-scale causal TCN over full input channels
         self.fast_branch = MultiScaleFastTCN(in_channels, d_model, dropout=dropout)
