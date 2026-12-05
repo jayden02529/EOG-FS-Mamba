@@ -1,8 +1,9 @@
 """Leave-One-Subject-Out (LOSO) training and Online Causal TTA evaluation for EOG gaze estimation.
 
 Example usage:
-  python -u train_loso.py --data_root /content/data/Dataset_Stationary --model fs_mamba_v1 --tta_mode full
-  python -u train_loso.py --data_root /content/data/Dataset_Stationary --model mamba_v0 --tta_mode none
+  # Module 2 ablation: FS-Mamba v2 + viewing-distance geometry norm + EMA + Online TTA
+  python -u train_loso.py --data_root /content/data/Dataset_Stationary \
+      --model fs_mamba_v2 --geom_norm --tta_mode full --save_dir /content/results_m2
 """
 
 from __future__ import annotations
@@ -22,7 +23,11 @@ from torch.utils.data import DataLoader
 
 from data.dataset import EOGWindowDataset, SubjectRecord, load_all_subjects
 from models.fs_mamba_v1 import FSMambaV1
+from models.fs_mamba_v2 import FSMambaV2
 from models.mamba_v0 import MambaV0
+
+
+REF_DIST_M = 0.60  # Canonical reference eye-to-screen distance (60 cm)
 
 
 def set_seed(seed: int = 42) -> None:
@@ -30,6 +35,18 @@ def set_seed(seed: int = 42) -> None:
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
+
+
+def to_canonical_angle(deg: np.ndarray, dist_m: float, ref_dist_m: float = REF_DIST_M) -> np.ndarray:
+    """Map gaze angle (deg) at subject's eye-screen distance `dist_m` to canonical `ref_dist_m`."""
+    rad = np.deg2rad(np.clip(deg, -80.0, 80.0))
+    return np.rad2deg(np.arctan(np.tan(rad) * (dist_m / ref_dist_m))).astype(np.float32)
+
+
+def from_canonical_angle(deg: np.ndarray, dist_m: float, ref_dist_m: float = REF_DIST_M) -> np.ndarray:
+    """Inverse map canonical angle (deg) at `ref_dist_m` back to subject's real `dist_m`."""
+    rad = np.deg2rad(np.clip(deg, -80.0, 80.0))
+    return np.rad2deg(np.arctan(np.tan(rad) * (ref_dist_m / dist_m))).astype(np.float32)
 
 
 def build_model(args: argparse.Namespace, in_channels: int) -> nn.Module:
@@ -51,7 +68,25 @@ def build_model(args: argparse.Namespace, in_channels: int) -> nn.Module:
             dropout=args.dropout,
             force_pytorch=args.force_pytorch,
         )
+    if args.model == "fs_mamba_v2":
+        return FSMambaV2(
+            in_channels=in_channels,
+            d_model=args.d_model,
+            n_slow_layers=args.n_layers,
+            d_state=args.d_state,
+            dropout=args.dropout,
+            force_pytorch=args.force_pytorch,
+        )
     raise ValueError(f"Unknown model: {args.model}")
+
+
+@torch.no_grad()
+def update_ema(ema_model: nn.Module, model: nn.Module, decay: float) -> None:
+    """Exponential moving average weight update for stable cross-subject generalization."""
+    for p_ema, p in zip(ema_model.parameters(), model.parameters()):
+        p_ema.data.mul_(decay).add_(p.data, alpha=1.0 - decay)
+    for b_ema, b in zip(ema_model.buffers(), model.buffers()):
+        b_ema.data.copy_(b.data)
 
 
 def compute_loss(
@@ -65,12 +100,10 @@ def compute_loss(
     transition_weight: float = 0.15,
 ) -> torch.Tensor:
     """Physics-consistent multi-objective loss with reaction-time transition downweighting."""
-    # Downweight unpredictable ~250ms post-jump physiological reaction-time frames
     w = steady_mask + (1.0 - steady_mask) * transition_weight  # (B, L)
     per_elem_gaze = F.smooth_l1_loss(pred, target, beta=1.0, reduction="none").mean(dim=-1)
     loss_gaze = (per_elem_gaze * w).sum() / (w.sum() + 1e-6)
 
-    # First-order velocity consistency (also downweighted at stimulus step discontinuities)
     dp = pred[:, 1:] - pred[:, :-1]
     dt = target[:, 1:] - target[:, :-1]
     w_vel = w[:, 1:] * w[:, :-1]
@@ -81,11 +114,24 @@ def compute_loss(
 
     if "drift_hat" in aux:
         drift_hat = aux["drift_hat"]
-        loss_drift_sup = F.smooth_l1_loss(drift_hat, syn_drift, beta=0.2)
+        # Enforce low-frequency smoothness on predicted residual drift
         loss_drift_smooth = torch.mean((drift_hat[:, 1:] - drift_hat[:, :-1]) ** 2)
-        loss = loss + lambda_drift * (loss_drift_sup + 5.0 * loss_drift_smooth)
+        if "raw_gaze" in aux:
+            # FS-Mamba v2: drift_hat is in angle space, regularize magnitude + smoothness
+            loss_drift_mag = torch.mean(drift_hat ** 2) * 0.01
+            loss = loss + lambda_drift * (loss_drift_mag + 5.0 * loss_drift_smooth)
+        else:
+            # FS-Mamba v1: auxiliary drift head supervises normalized synthetic drift
+            loss_drift_sup = F.smooth_l1_loss(drift_hat, syn_drift, beta=0.2)
+            loss = loss + lambda_drift * (loss_drift_sup + 5.0 * loss_drift_smooth)
 
     return loss
+
+
+def _r2_score(pred: np.ndarray, target: np.ndarray) -> float:
+    ss_res = float(np.sum((pred - target) ** 2))
+    ss_tot = float(np.sum((target - np.mean(target, axis=0, keepdims=True)) ** 2))
+    return 1.0 - ss_res / max(ss_tot, 1e-8)
 
 
 def compute_metrics(
@@ -94,11 +140,7 @@ def compute_metrics(
     cs: np.ndarray,
     steady_mask: np.ndarray,
 ) -> Dict[str, float]:
-    """Compute Horizontal, Vertical, and 2D Euclidean MAE/RMSE/CC across 3 scopes:
-      - `all`: full continuous stream (including blinks and reaction-time transitions)
-      - `nonblink`: CS in {1, 2}
-      - `steady`: steady-state fixation frames (CS in {1, 2} and >= rt_ms after target jump)
-    """
+    """Compute Horizontal, Vertical, and 2D MAE/RMSE/CC/R² across All, Non-blink, and Steady."""
     out: Dict[str, float] = {}
     masks = {
         "all": np.ones(len(cs), dtype=bool),
@@ -120,14 +162,21 @@ def compute_metrics(
         h_cc = float(np.corrcoef(p[:, 0], t[:, 0])[0, 1]) if np.std(p[:, 0]) > 1e-6 else 0.0
         v_cc = float(np.corrcoef(p[:, 1], t[:, 1])[0, 1]) if np.std(p[:, 1]) > 1e-6 else 0.0
 
+        h_r2 = _r2_score(p[:, 0:1], t[:, 0:1])
+        v_r2 = _r2_score(p[:, 1:2], t[:, 1:2])
+        r2_2d = _r2_score(p, t)
+
         out[f"{tag}_h_mae"] = h_mae
         out[f"{tag}_h_rmse"] = h_rmse
         out[f"{tag}_h_cc"] = h_cc
+        out[f"{tag}_h_r2"] = h_r2
         out[f"{tag}_v_mae"] = v_mae
         out[f"{tag}_v_rmse"] = v_rmse
         out[f"{tag}_v_cc"] = v_cc
+        out[f"{tag}_v_r2"] = v_r2
         out[f"{tag}_2d_mae"] = euc_mae
         out[f"{tag}_2d_rmse"] = euc_rmse
+        out[f"{tag}_2d_r2"] = r2_2d
     return out
 
 
@@ -138,10 +187,11 @@ def predict_stream_zeroshot(
     device: torch.device,
     chunk_sec: float = 8.0,
     overlap_sec: float = 4.0,
+    geom_norm: bool = False,
 ) -> Tuple[np.ndarray, float]:
-    """Strictly causal overlap-discard streaming inference (no chunk-boundary state reset artifacts)."""
+    """Strictly causal overlap-discard streaming inference."""
     model.eval()
-    x_full = torch.from_numpy(rec.features).unsqueeze(0).to(device)  # (1, N, C)
+    x_full = torch.from_numpy(rec.features).unsqueeze(0).to(device)
     chunk_len = int(round(chunk_sec * rec.fs))
     overlap_len = int(round(overlap_sec * rec.fs))
     n = x_full.shape[1]
@@ -152,12 +202,14 @@ def predict_stream_zeroshot(
         end = min(n, start + chunk_len)
         ctx_start = max(0, start - overlap_len)
         p_ctx, _ = model(x_full[:, ctx_start:end])
-        # Keep only the non-overlapping causal output for [start:end]
         p_out = p_ctx[:, start - ctx_start :]
         preds.append(p_out.squeeze(0).cpu().numpy())
     elapsed = time.perf_counter() - t0
     ms_per_frame = (elapsed / n) * 1000.0
-    return np.concatenate(preds, axis=0), ms_per_frame
+    pred_arr = np.concatenate(preds, axis=0)
+    if geom_norm:
+        pred_arr = from_canonical_angle(pred_arr, rec.dist_screen)
+    return pred_arr, ms_per_frame
 
 
 def predict_stream_online_tta(
@@ -170,10 +222,13 @@ def predict_stream_online_tta(
     tta_lr: float = 5e-4,
     tta_steps: int = 1,
     anchor_weight: float = 0.05,
+    geom_norm: bool = False,
 ) -> Tuple[np.ndarray, float]:
     """Strictly causal Online Test-Time Adaptation (Source-Free, Zero Test Labels)."""
     if tta_mode in ("none", "stat"):
-        return predict_stream_zeroshot(model, rec, device, chunk_sec=chunk_sec, overlap_sec=overlap_sec)
+        return predict_stream_zeroshot(
+            model, rec, device, chunk_sec=chunk_sec, overlap_sec=overlap_sec, geom_norm=geom_norm
+        )
 
     adapted = copy.deepcopy(model).to(device)
     adapted.eval()
@@ -225,7 +280,6 @@ def predict_stream_online_tta(
 
             loss_cons = F.smooth_l1_loss(p_pert, p_orig.detach(), beta=0.5)
 
-            # Velocity channels are [4:6] in the 6-channel dual-scale EOG layout
             if x_chunk.shape[-1] >= 6:
                 vel_mag = torch.norm(x_chunk[:, :, 4:6], dim=-1)
             elif x_chunk.shape[-1] >= 4:
@@ -248,20 +302,45 @@ def predict_stream_online_tta(
 
     elapsed = time.perf_counter() - t0
     ms_per_frame = (elapsed / n) * 1000.0
-    return np.concatenate(preds, axis=0), ms_per_frame
+    pred_arr = np.concatenate(preds, axis=0)
+    if geom_norm:
+        pred_arr = from_canonical_angle(pred_arr, rec.dist_screen)
+    return pred_arr, ms_per_frame
+
+
+def _with_canonical_targets(records: List[SubjectRecord]) -> List[SubjectRecord]:
+    """Create shallow copies with targets mapped to canonical REF_DIST_M for geometry-normalized training."""
+    out = []
+    for r in records:
+        out.append(
+            SubjectRecord(
+                subject_id=r.subject_id,
+                features=r.features,
+                targets=to_canonical_angle(r.targets, r.dist_screen),
+                control_signal=r.control_signal,
+                steady_mask=r.steady_mask,
+                fs=r.fs,
+                pd=r.pd,
+                dist_screen=r.dist_screen,
+            )
+        )
+    return out
 
 
 def train_one_fold(
     args: argparse.Namespace,
     train_records: List[SubjectRecord],
-    val_record: SubjectRecord,
+    val_records: List[SubjectRecord],
     device: torch.device,
 ) -> nn.Module:
     in_channels = train_records[0].features.shape[-1]
     model = build_model(args, in_channels).to(device)
+    use_ema = args.ema_decay > 0.0
+    ema_model = copy.deepcopy(model).to(device) if use_ema else None
 
+    ds_records = _with_canonical_targets(train_records) if args.geom_norm else train_records
     train_ds = EOGWindowDataset(
-        train_records,
+        ds_records,
         win_sec=args.win_sec,
         stride_sec=args.stride_sec,
         augment=True,
@@ -272,7 +351,8 @@ def train_one_fold(
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs)
 
     best_val_rmse = float("inf")
-    best_state = copy.deepcopy(model.state_dict())
+    best_state = copy.deepcopy((ema_model if use_ema else model).state_dict())
+    val_names = "+".join(r.subject_id for r in val_records)
 
     for epoch in range(1, args.epochs + 1):
         t_ep = time.perf_counter()
@@ -290,38 +370,51 @@ def train_one_fold(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
             optimizer.step()
+            if use_ema:
+                update_ema(ema_model, model, decay=args.ema_decay)
             total_loss += loss.item() * len(xb)
         scheduler.step()
 
-        # Subject-level validation on held-out training subject (never touches test subject)
-        val_pred, _ = predict_stream_zeroshot(model, val_record, device)
-        val_m = compute_metrics(val_pred, val_record.targets, val_record.control_signal, val_record.steady_mask)
-        val_score = val_m["steady_2d_rmse"]
+        # Evaluate EMA model (or raw model) across held-out training validation subject(s)
+        eval_model = ema_model if use_ema else model
+        val_ms = []
+        for vr in val_records:
+            vp, _ = predict_stream_zeroshot(eval_model, vr, device, geom_norm=args.geom_norm)
+            val_ms.append(compute_metrics(vp, vr.targets, vr.control_signal, vr.steady_mask))
 
-        if val_score < best_val_rmse:
-            best_val_rmse = val_score
-            best_state = copy.deepcopy(model.state_dict())
+        mean_h = float(np.mean([m["steady_h_rmse"] for m in val_ms]))
+        mean_v = float(np.mean([m["steady_v_rmse"] for m in val_ms]))
+        mean_2d = float(np.mean([m["steady_2d_rmse"] for m in val_ms]))
+        mean_all_2d = float(np.mean([m["all_2d_rmse"] for m in val_ms]))
+
+        if mean_2d < best_val_rmse:
+            best_val_rmse = mean_2d
+            best_state = copy.deepcopy(eval_model.state_dict())
 
         avg_loss = total_loss / max(1, len(train_ds))
         ep_sec = time.perf_counter() - t_ep
         print(
             f"    Epoch {epoch:02d}/{args.epochs:02d} ({ep_sec:.1f}s) | loss={avg_loss:.4f} "
-            f"| val({val_record.subject_id}) Steady H={val_m['steady_h_rmse']:.2f}° V={val_m['steady_v_rmse']:.2f}° "
-            f"(2D={val_m['steady_2d_rmse']:.2f}°) | All 2D={val_m['all_2d_rmse']:.2f}°",
+            f"| val({val_names}) Steady H={mean_h:.2f}° V={mean_v:.2f}° "
+            f"(2D={mean_2d:.2f}°) | All 2D={mean_all_2d:.2f}°",
             flush=True,
         )
 
-    model.load_state_dict(best_state)
-    return model
+    final_model = ema_model if use_ema else model
+    final_model.load_state_dict(best_state)
+    return final_model
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="EOG Continuous Gaze Estimation - LOSO & Online Causal TTA")
     parser.add_argument("--data_root", type=str, required=True, help="Path to Dataset_Stationary or Dataset_NonStationary")
-    parser.add_argument("--model", type=str, default="fs_mamba_v1", choices=["mamba_v0", "fs_mamba_v1"])
+    parser.add_argument("--model", type=str, default="fs_mamba_v2", choices=["mamba_v0", "fs_mamba_v1", "fs_mamba_v2"])
     parser.add_argument("--tta_mode", type=str, default="full", choices=["none", "stat", "full"])
+    parser.add_argument("--geom_norm", action="store_true", help="Normalize gaze targets using known eye-screen distance (Dist_screen)")
+    parser.add_argument("--ema_decay", type=float, default=0.99, help="EMA weight smoothing decay (0 to disable)")
+    parser.add_argument("--num_val", type=int, default=2, help="Number of held-out training subjects for validation (1 or 2)")
     parser.add_argument("--use_head_pose", action="store_true", help="Include Head_Pose features (for Dataset_NonStationary)")
-    parser.add_argument("--no_blink_suppress", action="store_true", help="Disable causal rolling-median blink suppression (for ablation)")
+    parser.add_argument("--no_blink_suppress", action="store_true", help="Disable zero-delay soft blink compression (for ablation)")
     parser.add_argument("--rt_ms", type=float, default=250.0, help="Physiological reaction-time transition window (ms)")
     parser.add_argument("--downsample", type=int, default=4, help="Downsample factor from 256 Hz (4 -> 64 Hz)")
     parser.add_argument("--win_sec", type=float, default=8.0, help="Training window length in seconds")
@@ -349,7 +442,8 @@ def main() -> None:
     blink_suppress = not args.no_blink_suppress
     print(
         f"Loading subjects from {args.data_root} (downsample={args.downsample}, "
-        f"online_scale={use_online_scale}, blink_suppress={blink_suppress}, rt_ms={args.rt_ms})...",
+        f"online_scale={use_online_scale}, blink_suppress={blink_suppress}, "
+        f"geom_norm={args.geom_norm}, ema_decay={args.ema_decay}, rt_ms={args.rt_ms})...",
         flush=True,
     )
     records = load_all_subjects(
@@ -374,18 +468,23 @@ def main() -> None:
     del probe
 
     rows = []
-    csv_path = os.path.join(args.save_dir, f"loso_{args.model}_tta-{args.tta_mode}.csv")
+    geom_tag = "_geom" if args.geom_norm else ""
+    csv_path = os.path.join(args.save_dir, f"loso_{args.model}_tta-{args.tta_mode}{geom_tag}.csv")
 
     for fold_idx, test_sid in enumerate(subject_ids):
         rem = [s for s in subject_ids if s != test_sid]
-        val_sid = rem[fold_idx % len(rem)]
-        train_sids = [s for s in rem if s != val_sid]
+        n_val = max(1, min(args.num_val, len(rem) - 1))
+        val_sids = [rem[(fold_idx + k) % len(rem)] for k in range(n_val)]
+        train_sids = [s for s in rem if s not in val_sids]
 
-        print(f"\n[Fold {fold_idx + 1}/{len(subject_ids)}] Test={test_sid} | Val={val_sid} | Train={len(train_sids)} subjects", flush=True)
+        print(
+            f"\n[Fold {fold_idx + 1}/{len(subject_ids)}] Test={test_sid} | Val={'+'.join(val_sids)} | Train={len(train_sids)} subjects",
+            flush=True,
+        )
         model = train_one_fold(
             args=args,
             train_records=[records[s] for s in train_sids],
-            val_record=records[val_sid],
+            val_records=[records[s] for s in val_sids],
             device=device,
         )
 
@@ -399,6 +498,7 @@ def main() -> None:
             tta_mode=args.tta_mode,
             tta_lr=args.tta_lr,
             tta_steps=args.tta_steps,
+            geom_norm=args.geom_norm,
         )
         metrics = compute_metrics(
             pred,
@@ -411,15 +511,16 @@ def main() -> None:
         rows.append(metrics)
 
         print(
-            f"  --> Test {test_sid} (Steady)   | H_MAE={metrics['steady_h_mae']:.2f}° H_RMSE={metrics['steady_h_rmse']:.2f}° (CC={metrics['steady_h_cc']:.3f}) "
-            f"| V_MAE={metrics['steady_v_mae']:.2f}° V_RMSE={metrics['steady_v_rmse']:.2f}° (CC={metrics['steady_v_cc']:.3f}) "
-            f"| 2D_MAE={metrics['steady_2d_mae']:.2f}°",
+            f"  --> Test {test_sid} (Steady)   | H_MAE={metrics['steady_h_mae']:.2f}° H_RMSE={metrics['steady_h_rmse']:.2f}° "
+            f"(CC={metrics['steady_h_cc']:.3f}, R2={metrics['steady_h_r2']:.3f}) "
+            f"| V_MAE={metrics['steady_v_mae']:.2f}° V_RMSE={metrics['steady_v_rmse']:.2f}° "
+            f"(CC={metrics['steady_v_cc']:.3f}, R2={metrics['steady_v_r2']:.3f}) "
+            f"| 2D_RMSE={metrics['steady_2d_rmse']:.2f}° (R2={metrics['steady_2d_r2']:.3f})",
             flush=True,
         )
         print(
-            f"  --> Test {test_sid} (All)      | H_MAE={metrics['all_h_mae']:.2f}° H_RMSE={metrics['all_h_rmse']:.2f}° "
-            f"| V_MAE={metrics['all_v_mae']:.2f}° V_RMSE={metrics['all_v_rmse']:.2f}° "
-            f"| 2D_MAE={metrics['all_2d_mae']:.2f}° | {ms_per_frame:.3f} ms/frame",
+            f"  --> Test {test_sid} (All)      | H_RMSE={metrics['all_h_rmse']:.2f}° V_RMSE={metrics['all_v_rmse']:.2f}° "
+            f"| 2D_RMSE={metrics['all_2d_rmse']:.2f}° (R2={metrics['all_2d_r2']:.3f}) | {ms_per_frame:.3f} ms/frame",
             flush=True,
         )
 
@@ -428,13 +529,13 @@ def main() -> None:
     df = pd.DataFrame(rows)
     print("\n==================== LOSO Summary (Mean ± Std) ====================", flush=True)
     for col in [
-        "steady_h_mae", "steady_h_rmse", "steady_h_cc",
-        "steady_v_mae", "steady_v_rmse", "steady_v_cc",
-        "steady_2d_mae", "steady_2d_rmse",
+        "steady_h_mae", "steady_h_rmse", "steady_h_cc", "steady_h_r2",
+        "steady_v_mae", "steady_v_rmse", "steady_v_cc", "steady_v_r2",
+        "steady_2d_mae", "steady_2d_rmse", "steady_2d_r2",
         "nonblink_h_mae", "nonblink_h_rmse",
         "nonblink_v_mae", "nonblink_v_rmse",
-        "all_h_mae", "all_h_rmse", "all_v_mae", "all_v_rmse",
-        "all_2d_mae", "all_2d_rmse", "ms_per_frame",
+        "all_h_rmse", "all_v_rmse",
+        "all_2d_mae", "all_2d_rmse", "all_2d_r2", "ms_per_frame",
     ]:
         print(f"  {col:18s}: {df[col].mean():.3f} ± {df[col].std(ddof=0):.3f}", flush=True)
     print(f"Saved results to: {csv_path}", flush=True)
