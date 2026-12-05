@@ -298,6 +298,13 @@ class FeatureLayoutTests(unittest.TestCase):
                 np.testing.assert_allclose(augmented, expected, atol=1e-7, rtol=0)
                 np.testing.assert_array_equal(augmented[:, 8:], features[:, 8:])
 
+    def test_zero_rot_deg_disables_cross_axis_rotation(self):
+        dataset = EOGWindowDataset([], mask_aug=False, drift_std=0.0, rot_deg=0.0)
+        features = np.broadcast_to(np.arange(1, 9, dtype=np.float32) / 100, (32, 8)).copy()
+        augmented, injected = dataset._apply_augmentation(features, 64.0, n_qdc_scales=3)
+        np.testing.assert_array_equal(injected, np.zeros((32, 2), dtype=np.float32))
+        np.testing.assert_array_equal(augmented, features)
+
     def test_augmentation_can_drop_last_qdc_pair_and_uses_correct_blink_channels(self):
         dataset = EOGWindowDataset([], mask_aug=True)
         zero = np.zeros((1, 2), dtype=np.float32)

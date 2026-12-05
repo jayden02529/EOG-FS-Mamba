@@ -393,14 +393,15 @@ class EOGWindowDataset(Dataset):
         has_velocity = use_velocity and C >= velocity_start + 2
 
         # 1. Small-angle electrode crosstalk rotation across all EOG H/V pairs
-        theta = np.deg2rad(np.random.uniform(-self.rot_deg, self.rot_deg))
-        c_t, s_t = np.cos(theta), np.sin(theta)
-        rot = np.array([[c_t, -s_t], [s_t, c_t]], dtype=np.float32)
-        for pair in qdc_pairs:
-            x_aug[:, pair] = x_aug[:, pair] @ rot.T
-        if has_velocity:
-            vel = slice(velocity_start, velocity_start + 2)
-            x_aug[:, vel] = x_aug[:, vel] @ rot.T
+        if self.rot_deg > 0.0:
+            theta = np.deg2rad(np.random.uniform(-self.rot_deg, self.rot_deg))
+            c_t, s_t = np.cos(theta), np.sin(theta)
+            rot = np.array([[c_t, -s_t], [s_t, c_t]], dtype=np.float32)
+            for pair in qdc_pairs:
+                x_aug[:, pair] = x_aug[:, pair] @ rot.T
+            if has_velocity:
+                vel = slice(velocity_start, velocity_start + 2)
+                x_aug[:, vel] = x_aug[:, vel] @ rot.T
 
         # 2. Synthetic slow baseline drift, attenuated in faster QDC streams.
         offset = np.random.normal(0.0, self.drift_std, size=(1, 2)).astype(np.float32)

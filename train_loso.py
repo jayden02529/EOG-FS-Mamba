@@ -461,6 +461,7 @@ def train_one_fold(
         stride_sec=args.stride_sec,
         augment=True,
         mask_aug=not args.no_mask_aug,
+        rot_deg=args.rot_deg,
         late_transition_masks=late_transition_masks,
     )
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=False)
@@ -583,6 +584,7 @@ def main() -> None:
     parser.add_argument("--eval_scale_mode", choices=SCALE_MODES, help="Override scaling for the test stream only")
     parser.add_argument("--geom_norm", action="store_true", help="Normalize gaze targets using Dist_screen")
     parser.add_argument("--no_mask_aug", action="store_true", help="Disable physics-aware perturbation masks during training (for ablation)")
+    parser.add_argument("--rot_deg", type=float, default=8.0, help="Max random EOG H/V crosstalk rotation augmentation in degrees (0 to disable)")
     parser.add_argument("--ema_decay", type=float, default=0.985, help="EMA weight smoothing decay (0 to disable)")
     parser.add_argument("--num_val", type=int, default=1, help="Number of held-out training subjects for validation")
     parser.add_argument("--use_head_pose", action="store_true", help="Include Head_Pose features (for Dataset_NonStationary)")
@@ -651,6 +653,8 @@ def main() -> None:
         not np.isfinite(args.late_transition_weight) or args.late_transition_weight < 0.0
     ):
         parser.error("--late_transition_weight must be finite and non-negative.")
+    if not np.isfinite(args.rot_deg) or args.rot_deg < 0.0:
+        parser.error("--rot_deg must be finite and non-negative.")
 
     save_dir = Path(args.save_dir).resolve()
     ckpt_dir = args.ckpt_dir.resolve() if args.ckpt_dir is not None else None
@@ -683,6 +687,10 @@ def main() -> None:
         if args.late_transition_weight is not None and args.late_transition_weight != source_weight:
             parser.error("--late_transition_weight must match the checkpoint's training weight during replay.")
         args.late_transition_weight = source_weight
+        source_rot_deg = source_config.get("rot_deg", 8.0)
+        if args.rot_deg != 8.0 and args.rot_deg != source_rot_deg:
+            parser.error("--rot_deg must match the checkpoint's training rotation during replay.")
+        args.rot_deg = source_rot_deg
 
     default_scale = "fixed" if args.tta_mode == "none" else "adaptive"
     source_scale_mode = source_manifest["source_scale_mode"] if source_manifest else args.scale_mode or default_scale
@@ -735,7 +743,8 @@ def main() -> None:
     mask_tag = "_nomask" if args.no_mask_aug else ""
     frontend_tag = "" if args.frontend == "hpf" else f"_{args.frontend}"
     late_tag = "" if args.late_transition_weight is None else f"_ltw-{args.late_transition_weight}"
-    csv_path = save_dir / f"loso_{args.model}_tta-{args.tta_mode}{geom_tag}{mask_tag}{frontend_tag}{late_tag}.csv"
+    rot_tag = "" if args.rot_deg == 8.0 else f"_rot-{args.rot_deg:g}"
+    csv_path = save_dir / f"loso_{args.model}_tta-{args.tta_mode}{geom_tag}{mask_tag}{frontend_tag}{late_tag}{rot_tag}.csv"
     manifest_path = save_dir / "manifest.json"
     manifest = {
         "format_version": 1,
