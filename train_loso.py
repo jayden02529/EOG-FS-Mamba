@@ -36,6 +36,7 @@ from models.mamba_v0 import MambaV0
 REF_DIST_M = 0.60
 SCALE_MODES = ("fixed", "fixed_ema", "adaptive")
 GAZE_LOSS_MODES = ("smooth_l1", "rmse_mix", "euc_mix")
+V3_ABLATION_KEYS = ("v3_no_gated_fast", "v3_no_observer_slow")
 TTA_CHUNK_SEC = 8.0
 OVERLAP_SEC = 4.0
 DEFAULT_CS3_WEIGHT = 1.0
@@ -83,8 +84,18 @@ def build_model(
             dropout=args.dropout,
             force_pytorch=args.force_pytorch,
         )
-    if args.model == "fs_mamba_v2":
-        return FSMambaV2(
+    if args.model in ("fs_mamba_v2", "fs_mamba_v3"):
+        model_type = FSMambaV2
+        branch_options = {}
+        if args.model == "fs_mamba_v3":
+            from models.fs_mamba_v3 import FSMambaV3
+
+            model_type = FSMambaV3
+            branch_options = {
+                "use_gated_fast": not getattr(args, "v3_no_gated_fast", False),
+                "use_observer_slow": not getattr(args, "v3_no_observer_slow", False),
+            }
+        return model_type(
             in_channels=in_channels,
             d_model=args.d_model,
             n_slow_layers=args.n_layers,
@@ -93,6 +104,7 @@ def build_model(
             force_pytorch=args.force_pytorch,
             drift_subtraction=not getattr(args, "no_drift_subtraction", False),
             vel_slice=vel_slice,
+            **branch_options,
         )
     raise ValueError(f"Unknown model: {args.model}")
 
@@ -632,15 +644,33 @@ def code_identity() -> dict:
         commit = None
     files = (
         "train_loso.py", "data/dataset.py", "data/dso.py",
-        "models/mamba_v0.py", "models/fs_mamba_v1.py", "models/fs_mamba_v2.py",
+        "models/mamba_v0.py", "models/fs_mamba_v1.py", "models/fs_mamba_v2.py", "models/fs_mamba_v3.py",
     )
     return {"git_commit": commit, "sha256": {name: sha256_file(root / name) for name in files}}
+
+
+def source_stats_code_matches(source_hashes: dict, current_hashes: dict, model: str) -> bool:
+    if source_hashes == current_hashes:
+        return True
+    if model == "fs_mamba_v3":
+        return False
+
+    # c9f4521 uses the same source-statistics routine, preprocessing and legacy models.
+    legacy_hashes = {path: digest for path, digest in current_hashes.items() if path != "models/fs_mamba_v3.py"}
+    legacy_hashes["train_loso.py"] = "ff10a36330847573fd2d7eedb39c493259b5a016a1346a123fc847219eed4d60"
+    return source_hashes == legacy_hashes
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="EOG Continuous Gaze Estimation - LOSO & Causal Online TTA")
     parser.add_argument("--data_root", type=str, required=True, help="Path to Dataset_Stationary or Dataset_NonStationary")
-    parser.add_argument("--model", type=str, default="fs_mamba_v2", choices=["mamba_v0", "fs_mamba_v1", "fs_mamba_v2"])
+    parser.add_argument("--model", default="fs_mamba_v2", choices=["mamba_v0", "fs_mamba_v1", "fs_mamba_v2", "fs_mamba_v3"])
+    parser.add_argument(
+        "--v3_no_gated_fast", action="store_true", help="Use the original fast TCN with fs_mamba_v3",
+    )
+    parser.add_argument(
+        "--v3_no_observer_slow", action="store_true", help="Use the original slow Mamba blocks with fs_mamba_v3",
+    )
     parser.add_argument("--frontend", choices=FRONTEND_MODES, default="hpf", help="Causal EOG frontend")
     parser.add_argument("--dso_f_slow", type=float, help="Override the slowest symmetric DSO leak frequency (Hz)")
     parser.add_argument("--dso_f_fast", type=float, help="Override the fastest symmetric DSO leak frequency (Hz)")
@@ -656,7 +686,7 @@ def main() -> None:
     parser.add_argument("--use_head_pose", action="store_true", help="Include Head_Pose features (for Dataset_NonStationary)")
     parser.add_argument("--no_blink_suppress", action="store_true", help="Disable zero-delay soft blink compression (for ablation)")
     parser.add_argument("--lambda_drift", type=float, default=0.1, help="Weight of the supervised drift loss")
-    parser.add_argument("--no_drift_subtraction", action="store_true", help="Disable v2 angle subtraction while keeping the drift head")
+    parser.add_argument("--no_drift_subtraction", action="store_true", help="Disable v2/v3 angle subtraction while keeping the drift head")
     parser.add_argument("--rt_ms", type=float, default=250.0, help="Physiological reaction-time transition window (ms)")
     parser.add_argument(
         "--late_transition_weight", type=float, default=None,
@@ -707,6 +737,9 @@ def main() -> None:
     parser.add_argument("--eval_only", action="store_true", help="Replay a completed training run without retraining")
     parser.add_argument("--ckpt_dir", type=Path, help="Training run directory containing checkpoints and manifest.json")
     args = parser.parse_args()
+    is_v3 = args.model == "fs_mamba_v3"
+    if not is_v3 and (args.v3_no_gated_fast or args.v3_no_observer_slow):
+        parser.error("--v3_no_gated_fast and --v3_no_observer_slow require --model fs_mamba_v3.")
 
     try:
         dso_settings = resolve_dso_settings(args.frontend, args.dso_f_slow, args.dso_f_fast, args.dso_theta)
@@ -734,8 +767,8 @@ def main() -> None:
         or min(args.tta_lr, args.anchor_weight, args.lambda_drift) < 0.0
     ):
         parser.error("Invalid TTA settings or drift-loss weight.")
-    if args.no_drift_subtraction and args.model != "fs_mamba_v2":
-        parser.error("--no_drift_subtraction applies to fs_mamba_v2.")
+    if args.no_drift_subtraction and args.model not in ("fs_mamba_v2", "fs_mamba_v3"):
+        parser.error("--no_drift_subtraction applies to fs_mamba_v2 and fs_mamba_v3.")
     if args.late_transition_weight is not None and (
         not np.isfinite(args.late_transition_weight) or args.late_transition_weight < 0.0
     ):
@@ -764,6 +797,8 @@ def main() -> None:
         )
         if args.frontend == "dso_asym_8ch":
             replay_keys += ("leak_frequencies_hz",)
+        if is_v3:
+            replay_keys += V3_ABLATION_KEYS
         mismatches = [key for key in replay_keys if source_config.get(key) != getattr(args, key)]
         if mismatches:
             parser.error(f"Replay arguments differ from the source training run: {', '.join(mismatches)}.")
@@ -851,6 +886,8 @@ def main() -> None:
         parser.error("Replay data do not match the source run's subject files.")
 
     probe = build_model(args, in_ch, vel_slice=vel_slice)
+    if is_v3:
+        probe.to(device)  # Observer dispatch is based on the device holding its weights.
     n_params = sum(p.numel() for p in probe.parameters())
     backend = probe.backend_name
     print(
@@ -871,16 +908,22 @@ def main() -> None:
     cs3_tag = "" if args.cs3_weight == DEFAULT_CS3_WEIGHT else f"_cs3-{args.cs3_weight:g}"
     loss_tag = "" if args.gaze_loss == "smooth_l1" else f"_loss-{args.gaze_loss}"
     vw_tag = "" if args.v_axis_weight == DEFAULT_V_AXIS_WEIGHT else f"_vw-{args.v_axis_weight:g}"
+    fast_tag = "_no-gated-fast" if args.v3_no_gated_fast else ""
+    slow_tag = "_no-observer-slow" if args.v3_no_observer_slow else ""
     csv_path = save_dir / (
         f"loso_{args.model}_tta-{args.tta_mode}{geom_tag}{mask_tag}{frontend_tag}{late_tag}{rot_tag}"
-        f"{stream_tag}{cs3_tag}{loss_tag}{vw_tag}.csv"
+        f"{stream_tag}{cs3_tag}{loss_tag}{vw_tag}{fast_tag}{slow_tag}.csv"
     )
     manifest_path = save_dir / "manifest.json"
+    config = {**vars(args), "ckpt_dir": str(ckpt_dir) if ckpt_dir else None}
+    if not is_v3:
+        for key in V3_ABLATION_KEYS:
+            del config[key]
     manifest = {
         "format_version": 1,
         "complete": False,
         "replay_of": str(ckpt_dir) if ckpt_dir else None,
-        "config": {**vars(args), "ckpt_dir": str(ckpt_dir) if ckpt_dir else None},
+        "config": config,
         "code": code_identity(),
         "dataset_sha256": dataset_sha256,
         "device": str(device),
@@ -896,7 +939,7 @@ def main() -> None:
     use_cached_prior = (
         source_manifest is not None
         and source_manifest["backend"] == backend
-        and source_manifest["code"]["sha256"] == manifest["code"]["sha256"]
+        and source_stats_code_matches(source_manifest["code"]["sha256"], manifest["code"]["sha256"], args.model)
     )
     write_manifest(manifest_path, manifest)
 

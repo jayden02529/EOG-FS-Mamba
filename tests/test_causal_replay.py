@@ -8,7 +8,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import numpy as np
 from scipy.io import savemat
@@ -19,9 +19,10 @@ from data.dataset import (
     EOGWindowDataset, SubjectRecord, causal_online_scale_norm_huber, compute_late_transition_mask,
     compute_steady_mask, load_subject_record, soft_blink_compress,
 )
-from models.fs_mamba_v1 import FSMambaV1
+from models.fs_mamba_v1 import FSMambaV1, MultiScaleFastTCN
 from models.fs_mamba_v2 import FSMambaV2
-from models.mamba_v0 import MambaV0
+from models.fs_mamba_v3 import FSMambaV3, GatedDepthwiseFastTCN, ObserverMambaBlock
+from models.mamba_v0 import CausalMambaBlock, MambaV0
 from train_loso import (
     collect_source_feature_stats, compute_loss, main, predict_stream_online_tta, predict_stream_zeroshot,
     velocity_magnitude,
@@ -415,6 +416,152 @@ class FeatureLayoutTests(unittest.TestCase):
                 expected[:, 1:6:2] += pulse[:, None]
                 expected[1:, 7] += np.diff(pulse) * 6.4
                 np.testing.assert_array_equal(augmented, expected)
+
+
+class V3ArchitectureTests(unittest.TestCase):
+    @torch.no_grad()
+    def test_full_and_chunked_v3_are_prefix_causal_and_label_independent(self):
+        rng = np.random.default_rng(309)
+        features = rng.normal(size=(576, 8)).astype(np.float32)
+        record = replace(synthetic_record(features), n_qdc_scales=3)
+        cut = 329
+        truncated = replace(
+            record, features=features[:cut], targets=record.targets[:cut],
+            control_signal=record.control_signal[:cut], steady_mask=record.steady_mask[:cut],
+        )
+        corrupted = features.copy()
+        corrupted[cut:, 1] += 1e6
+        perturbed = replace(record, features=corrupted)
+        relabeled = replace(
+            record, targets=rng.normal(size=record.targets.shape).astype(np.float32),
+            control_signal=np.full_like(record.control_signal, 3),
+            steady_mask=np.zeros_like(record.steady_mask),
+        )
+        model = FSMambaV3(
+            in_channels=8, d_model=16, n_slow_layers=1, force_pytorch=True, vel_slice=record.vel_slice,
+        ).eval()
+        # Exercise the learned gate with a nonconstant output as well as the causal branches.
+        final_linear = [layer for layer in model.reliability_gate if isinstance(layer, torch.nn.Linear)][-1]
+        final_linear.weight.fill_(0.125)
+        for full_stream in (False, True):
+            with self.subTest(full_stream=full_stream):
+                options = {"chunk_sec": 1.0, "overlap_sec": 4.0, "full_stream": full_stream}
+                expected, _ = predict_stream_zeroshot(model, record, CPU, **options)
+                short, _ = predict_stream_zeroshot(model, truncated, CPU, **options)
+                changed, _ = predict_stream_zeroshot(model, perturbed, CPU, **options)
+                labels, _ = predict_stream_online_tta(model, relabeled, CPU, tta_mode="stat", **options)
+                self.assertTrue(np.isfinite(expected).all())
+                np.testing.assert_allclose(short, expected[:cut], rtol=1e-5, atol=1e-6)
+                np.testing.assert_array_equal(changed[:cut], expected[:cut])
+                np.testing.assert_array_equal(labels, expected)
+
+    @torch.no_grad()
+    def test_v3_poles_and_parameter_budget(self):
+        model = FSMambaV3(in_channels=8, vel_slice=(6, 8), force_pytorch=True)
+        params = sum(parameter.numel() for parameter in model.parameters())
+        self.assertLessEqual(25_000, params)
+        self.assertLessEqual(params, 38_000)
+        self.assertIsInstance(model.fast_branch, GatedDepthwiseFastTCN)
+        for block in model.slow_blocks:
+            self.assertIsInstance(block, ObserverMambaBlock)
+            self.assertFalse(block.mamba.use_official)
+            for near_bounds in (False, True):
+                if near_bounds:
+                    block.mamba.A_fast_log.fill_(-80.0)
+                    block.mamba.A_slow_logit.fill_(80.0)
+                fast, slow = block.state_poles()
+                self.assertEqual(fast.shape[-1], 12)
+                self.assertEqual(slow.shape[-1], 4)
+                self.assertTrue(torch.isfinite(fast).all() and torch.isfinite(slow).all())
+                self.assertTrue((fast < 0).all() and (slow < 0).all())
+                self.assertLess(slow.abs().max().item(), fast.abs().min().item())
+
+    @torch.no_grad()
+    def test_v3_reliability_and_fusion_use_the_record_velocity_slice(self):
+        for width in (8, 14):
+            with self.subTest(width=width):
+                x = torch.full((2, 17, width), 80.0)
+                x[..., 6:8] = torch.tensor([3.0, 4.0])
+                model = FSMambaV3(
+                    in_channels=width, d_model=16, n_slow_layers=1, force_pytorch=True, vel_slice=(6, 8),
+                ).eval()
+                with (
+                    patch.object(model.reliability_gate, "forward", wraps=model.reliability_gate.forward) as reliability,
+                    patch.object(model.gate_proj, "forward", wraps=model.gate_proj.forward) as fusion,
+                ):
+                    pred, aux = model(x)
+                self.assertEqual(pred.shape, (2, 17, 2))
+                reliability_input = reliability.call_args.args[0]
+                torch.testing.assert_close(reliability_input[..., :-1], x, rtol=0, atol=0)
+                expected_speed = x.new_full((2, 17), 5.0)
+                for gate_input in (reliability_input, fusion.call_args.args[0]):
+                    torch.testing.assert_close(gate_input[..., -1], expected_speed, rtol=0, atol=0)
+                self.assertEqual(aux["rel_gate"].shape, (2, 17, 1))
+                self.assertTrue(((aux["rel_gate"] > 0) & (aux["rel_gate"] < 1)).all())
+                for logit in (-1_000, 1_000):
+                    model.reliability_gate[-1].bias.fill_(logit)
+                    rel_gate = model(x)[1]["rel_gate"]
+                    self.assertTrue(((rel_gate > 0) & (rel_gate < 1)).all())
+
+    def test_observer_paths_share_selective_scan_arguments_and_gradients(self):
+        def serial_scan(x, dt, a, b, c, skip, z, *, delta_softplus):
+            self.assertFalse(delta_softplus)
+            self.assertTrue(all(value.is_contiguous() for value in (x, dt, b, c, z)))
+            state = x.new_zeros((*x.shape[:2], a.shape[-1]))
+            outputs = []
+            for t in range(x.shape[-1]):
+                elapsed = dt[..., t, None]
+                signal = x[..., t]
+                state = (elapsed * a).exp() * state + elapsed * signal[..., None] * b[:, None, :, t]
+                readout = (state * c[:, None, :, t]).sum(dim=-1) + skip * signal
+                outputs.append(readout * F.silu(z[..., t]))
+            return torch.stack(outputs, dim=-1)
+
+        mixer = ObserverMambaBlock(d_model=8, d_state=8, force_pytorch=True).mamba
+        rng = torch.Generator().manual_seed(311)
+        x = torch.randn(2, 17, 8, generator=rng, requires_grad=True)
+        reliability = torch.linspace(0, 1, 17).view(1, 17, 1).repeat(2, 1, 1).requires_grad_()
+        expected = mixer(x, reliability)
+        with (
+            patch.object(type(mixer), "use_official", new_callable=PropertyMock, return_value=True),
+            patch("models.fs_mamba_v3._selective_scan_fn", side_effect=serial_scan) as scan,
+        ):
+            actual = mixer(x, reliability)
+        self.assertEqual(scan.call_count, 1)
+        torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+        grad_inputs = (x, reliability, mixer.A_fast_log, mixer.A_slow_logit, mixer.slow_b_logit)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual.square().sum(), grad_inputs),
+            torch.autograd.grad(expected.square().sum(), grad_inputs),
+            atol=1e-6, rtol=1e-5,
+        )
+
+    @torch.no_grad()
+    def test_v3_ablations_keep_other_branches_and_legacy_initialization(self):
+        options = {"in_channels": 8, "d_model": 16, "n_slow_layers": 1, "force_pytorch": True, "vel_slice": (6, 8)}
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(308)
+            legacy = FSMambaV2(**options).eval()
+            variants = {}
+            for gated_fast, observer_slow in ((True, True), (False, True), (True, False), (False, False)):
+                torch.manual_seed(308)
+                variants[gated_fast, observer_slow] = FSMambaV3(
+                    **options, use_gated_fast=gated_fast, use_observer_slow=observer_slow,
+                ).eval()
+            x = torch.randn(2, 17, 8)
+
+        full, old_fast, old_slow, old_both = variants.values()
+        self.assertIsInstance(old_fast.fast_branch, MultiScaleFastTCN)
+        self.assertIsInstance(old_slow.slow_blocks[0], CausalMambaBlock)
+        self.assertIsInstance(old_fast.slow_blocks[0], ObserverMambaBlock)
+        self.assertIsInstance(old_slow.fast_branch, GatedDepthwiseFastTCN)
+        torch.testing.assert_close(old_fast.slow_blocks.state_dict(), full.slow_blocks.state_dict(), rtol=0, atol=0)
+        torch.testing.assert_close(old_slow.fast_branch.state_dict(), full.fast_branch.state_dict(), rtol=0, atol=0)
+        torch.testing.assert_close(old_both.state_dict(), legacy.state_dict(), rtol=0, atol=0)
+        pred, aux = old_both(x)
+        torch.testing.assert_close(pred, legacy(x)[0], rtol=0, atol=0)
+        self.assertEqual(aux["rel_gate"].shape, (2, 17, 1))
+        self.assertTrue(((aux["rel_gate"] > 0) & (aux["rel_gate"] < 1)).all())
 
 
 class LateTransitionTests(unittest.TestCase):
@@ -1024,6 +1171,50 @@ class CLIReplayTests(unittest.TestCase):
                 base_args, *frontend, "--dso_f_fast", "0.06", "--save_dir", str(root / "ambiguous"), expected_status=2,
             )
             self.assertIn("apply to symmetric DSO only", error)
+
+    def test_v3_ablations_train_and_replay_same_folds_with_full_stream(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base_args = self.tiny_loso_args(root)
+            recipe = (
+                "--model", "fs_mamba_v3", "--frontend", "dso_asym_8ch", "--d_state", "16",
+                "--tta_mode", "stat", "--rt_ms", "125", "--late_transition_weight", "0.30", "--rot_deg", "0",
+            )
+            ablations = (("v3_no_gated_fast", "no-gated-fast"), ("v3_no_observer_slow", "no-observer-slow"))
+            fold_protocols = []
+            for flag, tag in ablations:
+                with self.subTest(flag=flag):
+                    train_dir, replay_dir = root / tag, root / f"{tag}-replay"
+                    self.run_cli(base_args, *recipe, f"--{flag}", "--save_dir", str(train_dir))
+                    replay = ("--eval_only", "--ckpt_dir", str(train_dir), "--full_stream")
+                    self.run_cli(base_args, *recipe, f"--{flag}", *replay, "--save_dir", str(replay_dir))
+                    source = json.loads((train_dir / "manifest.json").read_text())
+                    replayed = json.loads((replay_dir / "manifest.json").read_text())
+                    self.assertEqual(replayed["replay_of"], str(train_dir.resolve()))
+                    for directory, manifest, full_stream in ((train_dir, source, False), (replay_dir, replayed, True)):
+                        self.assertTrue(manifest["complete"])
+                        self.assertEqual(manifest["config"]["model"], "fs_mamba_v3")
+                        self.assertIs(manifest["config"]["full_stream"], full_stream)
+                        for other_flag, _ in ablations:
+                            self.assertIs(manifest["config"][other_flag], other_flag == flag)
+                        self.assertTrue(manifest["metrics_csv"].endswith(f"_{tag}.csv"))
+                        self.assertEqual("_fullstream" in manifest["metrics_csv"], full_stream)
+                        self.assertTrue((directory / manifest["metrics_csv"]).is_file())
+                    self.assertEqual(replayed["backend"], source["backend"])
+                    fold_protocols.append({sid: (fold["split"], fold["seed"]) for sid, fold in source["folds"].items()})
+                    for sid, fold in source["folds"].items():
+                        replay_fold = replayed["folds"][sid]
+                        for field in ("checkpoint", "split", "seed"):
+                            self.assertEqual(replay_fold[field], fold[field])
+                        with np.load(replay_dir / replay_fold["predictions"]) as output:
+                            self.assertEqual(output["pred"].shape, (128, 2))
+                            self.assertTrue(np.isfinite(output["pred"]).all())
+
+                    error = self.run_cli(
+                        base_args, *recipe, *replay, "--save_dir", str(root / "mismatch"), expected_status=2,
+                    )
+                    self.assertIn(flag, error)
+            self.assertEqual(fold_protocols[0], fold_protocols[1])
 
     def run_cli(self, base_args, *extra_args, expected_status=0):
         env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
