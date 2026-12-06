@@ -130,6 +130,41 @@ class CausalModelTests(unittest.TestCase):
                 np.testing.assert_array_equal(changed[:cut], expected[:cut])
                 np.testing.assert_array_equal(labels, expected)
 
+    def test_full_stream_is_one_pass_prefix_causal_and_label_independent(self):
+        rng = np.random.default_rng(77)
+        features = rng.normal(size=(320, 6)).astype(np.float32)
+        record = synthetic_record(features)
+        cut = 211
+        truncated = replace(
+            record, features=features[:cut], targets=record.targets[:cut],
+            control_signal=record.control_signal[:cut], steady_mask=record.steady_mask[:cut],
+        )
+        corrupted = features.copy()
+        corrupted[cut:] = rng.normal(0.0, 10.0, size=corrupted[cut:].shape)
+        perturbed = replace(record, features=corrupted)
+        relabeled = replace(
+            record, targets=rng.normal(size=record.targets.shape).astype(np.float32),
+            control_signal=np.full_like(record.control_signal, 3),
+            steady_mask=np.zeros_like(record.steady_mask),
+        )
+        model = FSMambaV2(d_model=16, n_slow_layers=1, d_state=4, force_pytorch=True).eval()
+        options = {"chunk_sec": 1.0, "overlap_sec": 0.5, "full_stream": True}
+
+        with patch.object(model, "forward", wraps=model.forward) as forward:
+            expected, _ = predict_stream_zeroshot(model, record, CPU, **options)
+        self.assertEqual(forward.call_count, 1)
+        self.assertEqual(forward.call_args.args[0].shape[1], len(features))
+        short, _ = predict_stream_zeroshot(model, truncated, CPU, **options)
+        changed, _ = predict_stream_zeroshot(model, perturbed, CPU, **options)
+        np.testing.assert_allclose(short, expected[:cut], atol=1e-5, rtol=1e-5)
+        np.testing.assert_array_equal(changed[:cut], expected[:cut])
+        for mode in ("none", "stat"):
+            with self.subTest(mode=mode):
+                labels, _ = predict_stream_online_tta(model, relabeled, CPU, tta_mode=mode, **options)
+                np.testing.assert_array_equal(labels, expected)
+        with self.assertRaisesRegex(ValueError, "full_stream"):
+            predict_stream_online_tta(model, record, CPU, tta_mode="full", **options)
+
     def test_v2_parameter_counts(self):
         model = FSMambaV2(force_pytorch=True)
         self.assertEqual(sum(param.numel() for param in model.parameters()), 26_156)
@@ -484,46 +519,73 @@ class LateTransitionTests(unittest.TestCase):
             rtol=0, atol=0,
         )
 
-
-    def test_rmse_mix_and_v_axis_weight_match_manual_formula(self):
+    def test_axis_weighted_gaze_modes_and_gradients_match_manual_formulas(self):
         pred = torch.tensor([[[1.2, -0.5], [0.4, 2.3], [-1.1, 0.9]]], dtype=torch.float64, requires_grad=True)
         target = torch.tensor([[[0.2, 0.5], [0.1, 0.3], [-0.1, -0.6]]], dtype=torch.float64)
-        drift_hat = torch.zeros_like(pred, requires_grad=True)
+        drift_hat = (0.2 * pred.detach()).requires_grad_()
         syn_drift = torch.zeros_like(pred)
-        steady = torch.ones((1, 3), dtype=torch.float64)
+        steady = pred.new_tensor([[1, 0, 0]])
+        late = pred.new_tensor([[0, 1, 1]])
+        control = torch.tensor([[3, 1, 3]])
 
-        w_v_ratio = 1.5
-        axis_w = pred.new_tensor([2.0 / (1.0 + w_v_ratio), 2.0 * w_v_ratio / (1.0 + w_v_ratio)])
-        per_axis = 0.5 * F.smooth_l1_loss(pred, target, beta=0.25, reduction="none") + 0.5 * (pred - target).square()
-        expected_gaze = (per_axis * axis_w).mean(dim=-1).sum() / (steady.sum() + 1e-6)
+        axis_weights = pred.new_tensor([0.8, 1.2])
+        gaze_weights = pred.new_tensor([[0.5, 0.30, 0.15]])
+        velocity_weights = pred.new_tensor([[0.15, 0.15**2]])
+        squared = (pred - target).square()
+
+        def smooth(beta):
+            pointwise = F.smooth_l1_loss(pred, target, beta=beta, reduction="none")
+            return (pointwise * axis_weights).mean(dim=-1)
+
+        per_frame = {
+            "smooth_l1": smooth(1.0),
+            "rmse_mix": 0.5 * (smooth(0.25) + (squared * axis_weights).mean(dim=-1)),
+            "euc_mix": 0.5 * (smooth(0.5) + torch.sqrt((squared * axis_weights).sum(dim=-1) + 1e-4)),
+        }
         vel = F.smooth_l1_loss(pred.diff(dim=1), target.diff(dim=1), beta=0.5, reduction="none").mean(dim=-1)
-        expected = expected_gaze + 0.15 * (vel.sum() / (2.0 + 1e-6))
+        velocity_loss = (vel * velocity_weights).sum() / (velocity_weights.sum() + 1e-6)
+        drift_loss = F.smooth_l1_loss(drift_hat, syn_drift, beta=0.2) + 5.0 * drift_hat.diff(dim=1).square().mean()
 
-        actual = compute_loss(
-            pred, target, {"drift_hat": drift_hat}, syn_drift, steady,
-            gaze_loss="rmse_mix", v_axis_weight=w_v_ratio,
-        )
-        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        for mode, gaze in per_frame.items():
+            with self.subTest(mode=mode):
+                gaze_loss = (gaze * gaze_weights).sum() / (gaze_weights.sum() + 1e-6)
+                expected = gaze_loss + 0.15 * velocity_loss + 0.1 * drift_loss
+                actual = compute_loss(
+                    pred, target, {"drift_hat": drift_hat}, syn_drift, steady,
+                    late_transition_mask=late, late_transition_weight=0.30, control_signal=control, cs3_weight=0.5,
+                    gaze_loss=mode, v_axis_weight=1.5,
+                )
+                torch.testing.assert_close(actual, expected, rtol=1e-14, atol=1e-14)
+                torch.testing.assert_close(
+                    torch.autograd.grad(actual, (pred, drift_hat)),
+                    torch.autograd.grad(expected, (pred, drift_hat), retain_graph=True),
+                    rtol=1e-14, atol=1e-14,
+                )
 
-    def test_full_stream_is_prefix_causal_and_label_independent(self):
-        rng = np.random.default_rng(77)
-        features = rng.normal(size=(320, 6)).astype(np.float32)
-        record = synthetic_record(features)
-        cut = 211
-        truncated = replace(
-            record, features=features[:cut], targets=record.targets[:cut],
-            control_signal=record.control_signal[:cut], steady_mask=record.steady_mask[:cut],
-        )
-        corrupted = features.copy()
-        corrupted[cut:] = rng.normal(0.0, 10.0, size=corrupted[cut:].shape)
-        perturbed = replace(record, features=corrupted)
-        model = FSMambaV2(d_model=16, n_slow_layers=1, d_state=4, force_pytorch=True).eval()
+    def test_gaze_gradients_are_finite_at_exact_match_and_extreme_axis_weights(self):
+        pred = torch.tensor([[[0.0, 0.0], [0.5, -1.0]]], requires_grad=True)
+        target = torch.zeros_like(pred)
+        steady = pred.new_ones((1, 2))
+        for mode in ("smooth_l1", "rmse_mix", "euc_mix"):
+            for ratio in (1.0, 1e308):
+                with self.subTest(mode=mode, ratio=ratio):
+                    loss = compute_loss(
+                        pred, target, {}, target, steady, lambda_vel=0.0, gaze_loss=mode, v_axis_weight=ratio,
+                    )
+                    grad, = torch.autograd.grad(loss, pred)
+                    self.assertTrue(torch.isfinite(loss))
+                    self.assertTrue(torch.isfinite(grad).all())
+                    torch.testing.assert_close(grad[0, 0], torch.zeros_like(grad[0, 0]), rtol=0, atol=0)
+                    self.assertLess(grad[0, 1, 1].item(), 0.0)
 
-        expected, _ = predict_stream_zeroshot(model, record, CPU, full_stream=True)
-        short, _ = predict_stream_zeroshot(model, truncated, CPU, full_stream=True)
-        changed, _ = predict_stream_zeroshot(model, perturbed, CPU, full_stream=True)
-        np.testing.assert_allclose(short, expected[:cut], atol=1e-5, rtol=1e-5)
-        np.testing.assert_allclose(changed[:cut], expected[:cut], atol=1e-6, rtol=1e-5)
+    def test_euclidean_loss_handles_large_finite_norms(self):
+        pred = torch.tensor([[[0.0, 0.0], [3e20, 4e20]]], requires_grad=True)
+        target = torch.zeros_like(pred)
+        loss = compute_loss(pred, target, {}, target, torch.ones_like(pred[..., 0]), lambda_vel=0.0, gaze_loss="euc_mix")
+        expected = pred.new_tensor((0.5 * 3.5e20 + 0.5 * 5e20) / (2.0 + 1e-6))
+        torch.testing.assert_close(loss, expected)
+        grad, = torch.autograd.grad(loss, pred)
+        self.assertTrue(torch.isfinite(grad).all())
 
 
 class OnlineTTATests(unittest.TestCase):
@@ -685,6 +747,9 @@ class CLIReplayTests(unittest.TestCase):
             self.assertIsNone(source_manifest["config"].pop("late_transition_weight"))
             self.assertEqual(source_manifest["config"].pop("overlap_sec"), 4.0)
             self.assertEqual(source_manifest["config"].pop("cs3_weight"), 1.0)
+            self.assertIs(source_manifest["config"].pop("full_stream"), False)
+            self.assertEqual(source_manifest["config"].pop("gaze_loss"), "smooth_l1")
+            self.assertEqual(source_manifest["config"].pop("v_axis_weight"), 1.0)
             source_manifest_path.write_text(json.dumps(source_manifest))
 
             for mode, directory, extra_args in (
@@ -702,6 +767,9 @@ class CLIReplayTests(unittest.TestCase):
                 self.assertEqual(manifest["config"]["frontend"], "hpf")
                 self.assertEqual(manifest["config"]["overlap_sec"], 4.0)
                 self.assertEqual(manifest["config"]["cs3_weight"], 1.0)
+                self.assertIs(manifest["config"]["full_stream"], False)
+                self.assertEqual(manifest["config"]["gaze_loss"], "smooth_l1")
+                self.assertEqual(manifest["config"]["v_axis_weight"], 1.0)
                 self.assertEqual(manifest["metrics_csv"], f"loso_fs_mamba_v2_tta-{mode}.csv")
                 self.assertEqual(manifest["source_scale_mode"], "adaptive")
                 self.assertEqual(manifest["eval_scale_mode"], "fixed" if mode == "none" else "adaptive")
@@ -794,6 +862,55 @@ class CLIReplayTests(unittest.TestCase):
                 "--save_dir", str(root / "wrong_weight"), expected_status=2,
             )
             self.assertIn("--cs3_weight", error)
+
+    def test_full_stream_replay_inherits_loss_and_can_restore_chunked_inference(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base_args = self.tiny_loso_args(root)
+            train_dir, inherit_dir, chunk_dir = root / "train", root / "inherited", root / "chunked"
+            recipe = ("--rt_ms", "125", "--tta_mode", "stat")
+            training = ("--full_stream", "--gaze_loss", "rmse_mix", "--v_axis_weight", "1.5")
+            self.run_cli(base_args, *recipe, *training, "--save_dir", str(train_dir))
+            replay = ("--eval_only", "--ckpt_dir", str(train_dir))
+            self.run_cli(base_args, *recipe, *replay, "--save_dir", str(inherit_dir))
+            self.run_cli(
+                base_args, *recipe, *replay, "--no-full_stream", "--overlap_sec", "8.0", "--save_dir", str(chunk_dir),
+            )
+
+            manifests = []
+            for directory, full_stream, tag in (
+                (train_dir, True, "fullstream"), (inherit_dir, True, "fullstream"), (chunk_dir, False, "ov-8"),
+            ):
+                manifest = json.loads((directory / "manifest.json").read_text())
+                manifests.append(manifest)
+                self.assertTrue(manifest["complete"])
+                self.assertIs(manifest["config"]["full_stream"], full_stream)
+                self.assertEqual(manifest["config"]["gaze_loss"], "rmse_mix")
+                self.assertEqual(manifest["config"]["v_axis_weight"], 1.5)
+                self.assertEqual(manifest["metrics_csv"], f"loso_fs_mamba_v2_tta-stat_{tag}_loss-rmse_mix_vw-1.5.csv")
+                self.assertTrue((directory / manifest["metrics_csv"]).is_file())
+
+            source, inherited, chunked = manifests
+            for sid, fold in source["folds"].items():
+                self.assertEqual(inherited["folds"][sid]["checkpoint"], fold["checkpoint"])
+                self.assertEqual(chunked["folds"][sid]["checkpoint"], fold["checkpoint"])
+                with (
+                    np.load(train_dir / fold["predictions"]) as original,
+                    np.load(inherit_dir / fold["predictions"]) as replayed,
+                ):
+                    np.testing.assert_array_equal(replayed["pred"], original["pred"])
+
+            for option, value, rejected in (
+                ("--gaze_loss", "smooth_l1", "--gaze_loss"),
+                ("--v_axis_weight", "1.0", "--v_axis_weight"),
+                ("--tta_mode", "full", "--full_stream"),
+            ):
+                with self.subTest(option=option):
+                    error = self.run_cli(
+                        base_args, *recipe, *replay, option, value,
+                        "--save_dir", str(root / "invalid"), expected_status=2,
+                    )
+                    self.assertIn(rejected, error)
 
     def test_dso_eight_channel_replay_checks_resolved_recipe(self):
         with TemporaryDirectory() as temporary:

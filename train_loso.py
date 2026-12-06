@@ -139,17 +139,30 @@ def compute_loss(
     if gaze_loss == "smooth_l1" and v_axis_weight == DEFAULT_V_AXIS_WEIGHT:
         per_elem_gaze = F.smooth_l1_loss(pred, target, beta=1.0, reduction="none").mean(dim=-1)
     else:
+        if not np.isfinite(v_axis_weight) or v_axis_weight <= 0.0:
+            raise ValueError("v_axis_weight must be finite and positive.")
+        # The mixed objectives include squares that can overflow in low precision.
+        gaze_pred = pred.float() if pred.dtype in (torch.float16, torch.bfloat16) else pred
+        gaze_target = target.float() if target.dtype in (torch.float16, torch.bfloat16) else target
         w_h = 2.0 / (1.0 + v_axis_weight)
-        w_v = 2.0 * v_axis_weight / (1.0 + v_axis_weight)
-        axis_w = pred.new_tensor([w_h, w_v])
+        w_v = 2.0 * (v_axis_weight / (1.0 + v_axis_weight))
+        axis_w = gaze_pred.new_tensor([w_h, w_v])
         if gaze_loss == "smooth_l1":
-            per_elem_gaze = (F.smooth_l1_loss(pred, target, beta=1.0, reduction="none") * axis_w).mean(dim=-1)
+            smooth = F.smooth_l1_loss(gaze_pred, gaze_target, beta=1.0, reduction="none")
+            per_elem_gaze = (smooth * axis_w).mean(dim=-1)
         elif gaze_loss == "rmse_mix":
-            per_axis = 0.5 * F.smooth_l1_loss(pred, target, beta=0.25, reduction="none") + 0.5 * (pred - target).square()
-            per_elem_gaze = (per_axis * axis_w).mean(dim=-1)
+            smooth = F.smooth_l1_loss(gaze_pred, gaze_target, beta=0.25, reduction="none")
+            # Fold the equal mixture and two-axis mean into the weights before squaring.
+            error = (gaze_pred - gaze_target) * (0.5 * axis_w.sqrt())
+            per_elem_gaze = ((0.25 * smooth) * axis_w + error.square()).sum(dim=-1)
         elif gaze_loss == "euc_mix":
-            s_l1 = (F.smooth_l1_loss(pred, target, beta=0.5, reduction="none") * axis_w).mean(dim=-1)
-            euc = torch.sqrt(((pred - target).square() * axis_w).sum(dim=-1) + 1e-4)
+            smooth = F.smooth_l1_loss(gaze_pred, gaze_target, beta=0.5, reduction="none")
+            s_l1 = (smooth * axis_w).mean(dim=-1)
+            error = (gaze_pred - gaze_target) * axis_w.sqrt()
+            # Keep the original 0.01-degree smoothing floor and avoid squaring large errors.
+            scale = error.detach().abs().amax(dim=-1).clamp_min(0.01)
+            scaled_error = error / scale.unsqueeze(-1)
+            euc = scale * torch.sqrt(scaled_error.square().sum(dim=-1) + (0.01 / scale).square())
             per_elem_gaze = 0.5 * s_l1 + 0.5 * euc
         else:
             raise ValueError(f"Unknown gaze_loss {gaze_loss!r}; expected {', '.join(GAZE_LOSS_MODES)}.")
@@ -315,19 +328,10 @@ def predict_stream_zeroshot(
     x_full = torch.from_numpy(rec.features).unsqueeze(0).to(device)
     n = x_full.shape[1]
     if full_stream:
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
-        elif device.type == "mps":
-            torch.mps.synchronize()
         t0 = time.perf_counter()
         p_full, _ = model(x_full)
-        if device.type == "cuda":
-            torch.cuda.synchronize(device)
-        elif device.type == "mps":
-            torch.mps.synchronize()
-        elapsed = time.perf_counter() - t0
         pred_arr = p_full.squeeze(0).cpu().numpy()
-        ms_per_frame = (elapsed / n) * 1000.0
+        elapsed = time.perf_counter() - t0
     else:
         chunk_len = frames_per_chunk(chunk_sec, rec.fs)
         overlap_len = int(round(min(overlap_sec, n / rec.fs) * rec.fs))
@@ -341,11 +345,10 @@ def predict_stream_zeroshot(
             p_out = p_ctx[:, start - ctx_start :]
             preds.append(p_out.squeeze(0).cpu().numpy())
         elapsed = time.perf_counter() - t0
-        ms_per_frame = (elapsed / n) * 1000.0
         pred_arr = np.concatenate(preds, axis=0)
     if geom_norm:
         pred_arr = from_canonical_angle(pred_arr, rec.dist_screen)
-    return pred_arr, ms_per_frame
+    return pred_arr, (elapsed / n) * 1000.0
 
 
 def predict_stream_online_tta(
@@ -372,6 +375,8 @@ def predict_stream_online_tta(
             model, rec, device, chunk_sec=chunk_sec, overlap_sec=overlap_sec, geom_norm=geom_norm,
             full_stream=full_stream,
         )
+    if full_stream:
+        raise ValueError("--full_stream is only supported with --tta_mode none or stat.")
 
     adapted = copy.deepcopy(model).to(device)
     adapted.eval()
@@ -663,7 +668,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--gaze_loss", choices=GAZE_LOSS_MODES,
-        help="Primary gaze loss mode (default smooth_l1, inherited on replay)",
+        help="Gaze loss (default smooth_l1, inherited on replay). "
+             "rmse_mix blends Smooth L1 and squared error, euc_mix blends Smooth L1 and Euclidean error.",
     )
     parser.add_argument(
         "--v_axis_weight", type=float,
@@ -688,8 +694,8 @@ def main() -> None:
         help=f"Past context per prediction chunk in seconds (default {OVERLAP_SEC}, inherited unless overridden on replay)",
     )
     parser.add_argument(
-        "--full_stream", action="store_true",
-        help="Run strictly causal full-stream forward without chunk state reset (tta_mode none/stat only)",
+        "--full_stream", action=argparse.BooleanOptionalAction, default=None,
+        help="Score one causal forward pass without chunk resets (none/stat only, inherited on replay)",
     )
     parser.add_argument("--warmup_chunks", type=int, default=4, help="Initial chunks with moment updates only")
     parser.add_argument("--anchor_weight", type=float, default=0.1)
@@ -785,14 +791,23 @@ def main() -> None:
         args.v_axis_weight = source_v_axis_weight
     if args.overlap_sec is None:
         args.overlap_sec = source_config.get("overlap_sec", OVERLAP_SEC)
+    if args.full_stream is None:
+        args.full_stream = source_config.get("full_stream", False)
     for option in ("overlap_sec", "cs3_weight"):
         value = getattr(args, option)
         if not np.isfinite(value) or value < 0.0:
             parser.error(f"--{option} must be finite and non-negative.")
-    if not np.isfinite(args.v_axis_weight) or args.v_axis_weight <= 0.0:
+    if args.gaze_loss not in GAZE_LOSS_MODES:
+        parser.error(f"--gaze_loss must be one of {', '.join(GAZE_LOSS_MODES)}.")
+    if (
+        not isinstance(args.v_axis_weight, (int, float)) or isinstance(args.v_axis_weight, bool)
+        or not np.isfinite(args.v_axis_weight) or args.v_axis_weight <= 0.0
+    ):
         parser.error("--v_axis_weight must be finite and positive.")
+    if not isinstance(args.full_stream, bool):
+        parser.error("The source manifest's full_stream setting must be boolean.")
     if args.full_stream and args.tta_mode == "full":
-        parser.error("--full_stream is only supported with --tta_mode none or stat.")
+        parser.error("Use --tta_mode none or stat with --full_stream, or select --no-full_stream.")
     if source_manifest is not None and args.cs3_weight != source_cs3_weight:
         parser.error("--cs3_weight must match the checkpoint's training weight during replay.")
     if source_manifest is not None and args.gaze_loss != source_gaze_loss:
