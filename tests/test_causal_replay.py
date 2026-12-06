@@ -1,6 +1,8 @@
 import json
 import os
+from contextlib import redirect_stdout
 from dataclasses import replace
+from io import StringIO
 from pathlib import Path
 import subprocess
 import sys
@@ -20,7 +22,10 @@ from data.dataset import (
 from models.fs_mamba_v1 import FSMambaV1
 from models.fs_mamba_v2 import FSMambaV2
 from models.mamba_v0 import MambaV0
-from train_loso import collect_source_feature_stats, compute_loss, predict_stream_online_tta, velocity_magnitude
+from train_loso import (
+    collect_source_feature_stats, compute_loss, main, predict_stream_online_tta, predict_stream_zeroshot,
+    velocity_magnitude,
+)
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -73,6 +78,57 @@ class CausalModelTests(unittest.TestCase):
                 expected = model(raw)[0][:, :40]
                 torch.testing.assert_close(model(raw[:, :40])[0], expected)
                 torch.testing.assert_close(model(modified)[0][:, :40], expected)
+
+    def test_streaming_default_matches_the_legacy_four_second_forward(self):
+        rng = np.random.default_rng(43)
+        record = synthetic_record(rng.normal(size=(640, 6)).astype(np.float32))
+        model = FSMambaV2(d_model=16, n_slow_layers=1, d_state=4, force_pytorch=True).eval()
+        chunk_frames = 64
+        overlap_frames = 256
+        expected = []
+        with torch.no_grad():
+            stream = torch.from_numpy(record.features).unsqueeze(0)
+            for start in range(0, len(record.features), chunk_frames):
+                context = max(0, start - overlap_frames)
+                prefix, _ = model(stream[:, context:start + chunk_frames])
+                expected.append(prefix[0, start - context:].numpy())
+        expected = np.concatenate(expected)
+
+        implicit, _ = predict_stream_zeroshot(model, record, CPU, chunk_sec=1.0)
+        explicit, _ = predict_stream_online_tta(
+            model, record, CPU, tta_mode="stat", chunk_sec=1.0, overlap_sec=4.0,
+        )
+        np.testing.assert_array_equal(implicit, expected)
+        np.testing.assert_array_equal(explicit, expected)
+
+    def test_streaming_four_and_eight_second_history_is_prefix_causal_and_label_independent(self):
+        rng = np.random.default_rng(44)
+        features = rng.normal(size=(800, 6)).astype(np.float32)
+        record = synthetic_record(features)
+        cut = 678  # Inside a chunk, after both history lengths have been exercised
+        truncated = replace(
+            record, features=features[:cut], targets=record.targets[:cut],
+            control_signal=record.control_signal[:cut], steady_mask=record.steady_mask[:cut],
+        )
+        corrupted = features.copy()
+        corrupted[cut:] = rng.normal(0.0, 10.0, size=corrupted[cut:].shape)
+        perturbed = replace(record, features=corrupted)
+        relabeled = replace(
+            record, targets=rng.normal(size=record.targets.shape).astype(np.float32),
+            control_signal=np.full_like(record.control_signal, 3),
+            steady_mask=np.zeros_like(record.steady_mask),
+        )
+        model = FSMambaV2(d_model=16, n_slow_layers=1, d_state=4, force_pytorch=True)
+        for overlap in (4.0, 8.0):
+            with self.subTest(overlap=overlap):
+                options = {"chunk_sec": 2.0, "overlap_sec": overlap}
+                expected, _ = predict_stream_zeroshot(model, record, CPU, **options)
+                short, _ = predict_stream_zeroshot(model, truncated, CPU, **options)
+                changed, _ = predict_stream_zeroshot(model, perturbed, CPU, **options)
+                labels, _ = predict_stream_online_tta(model, relabeled, CPU, tta_mode="stat", **options)
+                np.testing.assert_allclose(short, expected[:cut], atol=1e-6, rtol=1e-5)
+                np.testing.assert_array_equal(changed[:cut], expected[:cut])
+                np.testing.assert_array_equal(labels, expected)
 
     def test_v2_parameter_counts(self):
         model = FSMambaV2(force_pytorch=True)
@@ -367,6 +423,8 @@ class LateTransitionTests(unittest.TestCase):
         steady[:, 8:24] = 0.0
         late = torch.zeros_like(steady)
         late[:, 16:24] = 1.0
+        control = torch.ones_like(steady, dtype=torch.int64)
+        control[:, 20:28] = 3
 
         # The 4e23eff loss, including the reduction order and denominators.
         w = steady + (1.0 - steady) * 0.15
@@ -383,14 +441,48 @@ class LateTransitionTests(unittest.TestCase):
                 w_gaze = w if weight is None else torch.where(late.bool(), weight, w)
                 gaze = (per_gaze * w_gaze).sum() / (w_gaze.sum() + 1e-6)
                 expected = gaze + 0.15 * vel + 0.1 * (drift_sup + 5.0 * drift_smooth)
-                actual = compute_loss(
-                    pred, target, aux, syn_drift, steady,
-                    late_transition_mask=late, late_transition_weight=weight,
-                )
-                torch.testing.assert_close(actual, expected, rtol=0, atol=0)
                 expected_grad = torch.autograd.grad(expected, (pred, drift_hat), retain_graph=True)
-                actual_grad = torch.autograd.grad(actual, (pred, drift_hat))
-                torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+                for cs_options in ({}, {"control_signal": control, "cs3_weight": 1.0}, {"cs3_weight": 0.5}):
+                    actual = compute_loss(
+                        pred, target, aux, syn_drift, steady,
+                        late_transition_mask=late, late_transition_weight=weight, **cs_options,
+                    )
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+                    actual_grad = torch.autograd.grad(actual, (pred, drift_hat))
+                    torch.testing.assert_close(actual_grad, expected_grad, rtol=0, atol=0)
+
+    def test_cs3_weight_applies_after_ltw_only_to_gaze(self):
+        pred = torch.tensor([[[0.4, -0.6], [1.8, 0.2], [0.1, 0.7], [-0.7, 2.1], [1.4, -1.8], [0.8, -0.9]]],
+                            dtype=torch.float64, requires_grad=True)
+        target = torch.tensor([[[0.2, 0.1], [0.3, -0.4], [0.5, -0.3], [0.2, 0.7], [0.8, 1.1], [1.0, 2.0]]],
+                              dtype=torch.float64)
+        drift_hat = (0.2 * pred.detach()).requires_grad_()
+        syn_drift = torch.full_like(drift_hat, 0.1)
+        steady = pred.new_tensor([[1, 0, 0, 0, 1, 0]])
+        late = pred.new_tensor([[0, 1, 0, 1, 0, 1]])
+        control = torch.tensor([[1, 1, 3, 3, 3, 2]])
+
+        # Hand-calculated gaze weights include ordinary, late, and steady CS3 frames.
+        gaze_weights = pred.new_tensor([[1, 0.30, 0.075, 0.15, 0.50, 0.30]])
+        velocity_weights = pred.new_tensor([[0.15, 0.15**2, 0.15**2, 0.15, 0.15]])
+        gaze = F.smooth_l1_loss(pred, target, beta=1.0, reduction="none").mean(dim=-1)
+        vel = F.smooth_l1_loss(pred.diff(dim=1), target.diff(dim=1), beta=0.5, reduction="none").mean(dim=-1)
+        drift = F.smooth_l1_loss(drift_hat, syn_drift, beta=0.2) + 5.0 * drift_hat.diff(dim=1).square().mean()
+        expected = (
+            (gaze * gaze_weights).sum() / (gaze_weights.sum() + 1e-6)
+            + 0.15 * ((vel * velocity_weights).sum() / (velocity_weights.sum() + 1e-6))
+            + 0.1 * drift
+        )
+        actual = compute_loss(
+            pred, target, {"drift_hat": drift_hat}, syn_drift, steady,
+            late_transition_mask=late, late_transition_weight=0.30, control_signal=control, cs3_weight=0.5,
+        )
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, (pred, drift_hat)),
+            torch.autograd.grad(expected, (pred, drift_hat)),
+            rtol=0, atol=0,
+        )
 
 
 class OnlineTTATests(unittest.TestCase):
@@ -515,9 +607,9 @@ class OnlineTTATests(unittest.TestCase):
 
 
 class CLIReplayTests(unittest.TestCase):
-    def tiny_loso_args(self, root):
+    def tiny_loso_args(self, root, *, frames=128):
         data_root = root / "Dataset_Stationary"
-        raw_index = np.arange(513)
+        raw_index = np.arange(4 * frames + 1)
         target = np.vstack([np.sin((raw_index // 64) * 0.8), np.cos((raw_index // 64) * 0.8)]) * 7
         control = np.where(raw_index % 128 < 96, 1, 3)
         control[-1] = 30
@@ -550,6 +642,8 @@ class CLIReplayTests(unittest.TestCase):
             source_manifest = json.loads(source_manifest_path.read_text())
             self.assertEqual(source_manifest["config"].pop("frontend"), "hpf")
             self.assertIsNone(source_manifest["config"].pop("late_transition_weight"))
+            self.assertEqual(source_manifest["config"].pop("overlap_sec"), 4.0)
+            self.assertEqual(source_manifest["config"].pop("cs3_weight"), 1.0)
             source_manifest_path.write_text(json.dumps(source_manifest))
 
             for mode, directory, extra_args in (
@@ -565,6 +659,9 @@ class CLIReplayTests(unittest.TestCase):
                 self.assertTrue(manifest["complete"])
                 self.assertEqual(manifest["replay_of"], str(checkpoint_dir.resolve()))
                 self.assertEqual(manifest["config"]["frontend"], "hpf")
+                self.assertEqual(manifest["config"]["overlap_sec"], 4.0)
+                self.assertEqual(manifest["config"]["cs3_weight"], 1.0)
+                self.assertEqual(manifest["metrics_csv"], f"loso_fs_mamba_v2_tta-{mode}.csv")
                 self.assertEqual(manifest["source_scale_mode"], "adaptive")
                 self.assertEqual(manifest["eval_scale_mode"], "fixed" if mode == "none" else "adaptive")
                 for sid, fold in source_manifest["folds"].items():
@@ -595,6 +692,12 @@ class CLIReplayTests(unittest.TestCase):
             for filename, data in checkpoints_before.items():
                 self.assertEqual((checkpoint_dir / filename).read_bytes(), data)
 
+            error = self.run_cli(
+                base_args, "--tta_mode", "stat", "--eval_only", "--ckpt_dir", str(checkpoint_dir),
+                "--cs3_weight", "0.5", "--save_dir", str(root / "wrong_legacy_weight"), expected_status=2,
+            )
+            self.assertIn("--cs3_weight", error)
+
             source_manifest["config"]["frontend"] = "dso_8ch"
             source_manifest_path.write_text(json.dumps(source_manifest))
             error = self.run_cli(
@@ -602,6 +705,54 @@ class CLIReplayTests(unittest.TestCase):
                 "--save_dir", str(root / "mismatched"), expected_status=2,
             )
             self.assertIn("Replay arguments differ from the source training run: frontend", error)
+
+    def test_replay_can_change_overlap_but_requires_the_source_cs3_weight(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base_args = self.tiny_loso_args(root, frames=352)
+            source_dir, replay_dir = root / "source", root / "replay"
+            recipe = ("--tta_mode", "stat", "--late_transition_weight", "0.30", "--rt_ms", "125")
+            self.run_cli(base_args, *recipe, "--cs3_weight", "0.5", "--save_dir", str(source_dir))
+            source = json.loads((source_dir / "manifest.json").read_text())
+            replay = ("--eval_only", "--ckpt_dir", str(source_dir), "--overlap_sec", "8.0")
+            argv = ["train_loso.py", *base_args, *recipe, *replay, "--save_dir", str(replay_dir)]
+            with (
+                patch.object(sys, "argv", argv),
+                patch("train_loso.predict_stream_online_tta", wraps=predict_stream_online_tta) as predict,
+                redirect_stdout(StringIO()),
+            ):
+                main()
+            self.assertEqual([call.kwargs["overlap_sec"] for call in predict.call_args_list], [8.0] * 3)
+            replayed = json.loads((replay_dir / "manifest.json").read_text())
+
+            for directory, manifest, overlap, suffix in (
+                (source_dir, source, 4.0, "_cs3-0.5.csv"),
+                (replay_dir, replayed, 8.0, "_ov-8_cs3-0.5.csv"),
+            ):
+                self.assertTrue(manifest["complete"])
+                self.assertEqual(manifest["config"]["overlap_sec"], overlap)
+                self.assertEqual(manifest["config"]["cs3_weight"], 0.5)
+                self.assertEqual(manifest["metrics_csv"], f"loso_fs_mamba_v2_tta-stat_ltw-0.3{suffix}")
+                self.assertTrue((directory / manifest["metrics_csv"]).is_file())
+
+            self.assertEqual(replayed["replay_of"], str(source_dir.resolve()))
+            for sid, fold in source["folds"].items():
+                replay_fold = replayed["folds"][sid]
+                self.assertEqual(replay_fold["checkpoint"], fold["checkpoint"])
+                with (
+                    np.load(source_dir / fold["predictions"]) as four,
+                    np.load(replay_dir / replay_fold["predictions"]) as eight,
+                ):
+                    # Both configurations have exactly the same history through the chunk starting at 4 s.
+                    common_frames = int(4.5 * four["fs"].item())
+                    np.testing.assert_array_equal(four["pred"][:common_frames], eight["pred"][:common_frames])
+                    self.assertTrue(np.isfinite(eight["pred"]).all())
+
+            error = self.run_cli(
+                base_args, *recipe, *replay, "--cs3_weight", "1.0",
+                "--save_dir", str(root / "wrong_weight"), expected_status=2,
+            )
+            self.assertIn("--cs3_weight", error)
 
     def test_dso_eight_channel_replay_checks_resolved_recipe(self):
         with TemporaryDirectory() as temporary:
@@ -673,7 +824,10 @@ class CLIReplayTests(unittest.TestCase):
             base_args = self.tiny_loso_args(root)
             train_dir, replay_dir = root / "train", root / "replay"
             frontend = ["--frontend", "dso_asym_8ch", "--tta_mode", "stat"]
-            self.run_cli(base_args, *frontend, "--late_transition_weight", "0.30", "--save_dir", str(train_dir))
+            self.run_cli(
+                base_args, *frontend, "--late_transition_weight", "0.30", "--overlap_sec", "8.0",
+                "--save_dir", str(train_dir),
+            )
             replay = ["--eval_only", "--ckpt_dir", str(train_dir)]
             self.run_cli(base_args, *frontend, *replay, "--save_dir", str(replay_dir))
             manifest_path = train_dir / "manifest.json"
@@ -684,8 +838,9 @@ class CLIReplayTests(unittest.TestCase):
                 self.assertTrue(manifest["complete"])
                 self.assertEqual(manifest["config"]["leak_frequencies_hz"], frequencies)
                 self.assertEqual(manifest["config"]["late_transition_weight"], 0.30)
+                self.assertEqual(manifest["config"]["overlap_sec"], 8.0)
                 self.assertEqual(manifest["dso_settings"], {"leak_frequencies_hz": frequencies, "theta": 3.5})
-                self.assertEqual(manifest["metrics_csv"], "loso_fs_mamba_v2_tta-stat_dso_asym_8ch_ltw-0.3.csv")
+                self.assertEqual(manifest["metrics_csv"], "loso_fs_mamba_v2_tta-stat_dso_asym_8ch_ltw-0.3_ov-8.csv")
             for sid, fold in stat["folds"].items():
                 with (
                     np.load(train_dir / fold["predictions"]) as original,

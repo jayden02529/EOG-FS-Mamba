@@ -37,6 +37,7 @@ REF_DIST_M = 0.60
 SCALE_MODES = ("fixed", "fixed_ema", "adaptive")
 TTA_CHUNK_SEC = 8.0
 OVERLAP_SEC = 4.0
+DEFAULT_CS3_WEIGHT = 1.0
 MIN_TTA_FRAMES = 16
 MIN_CALM_FRAMES = 8
 CALM_SPEED = 1.2
@@ -114,14 +115,25 @@ def compute_loss(
     *,
     late_transition_mask: Optional[torch.Tensor] = None,
     late_transition_weight: Optional[float] = None,
+    control_signal: Optional[torch.Tensor] = None,
+    cs3_weight: float = DEFAULT_CS3_WEIGHT,
 ) -> torch.Tensor:
     """Physics-consistent multi-objective loss with reaction-time transition downweighting."""
     w = steady_mask + (1.0 - steady_mask) * transition_weight
     w_gaze = w
     if late_transition_weight is not None and late_transition_mask is not None:
         w_gaze = w + (1.0 - steady_mask) * late_transition_mask * (late_transition_weight - transition_weight)
+    gaze_eps = 1e-6
+    if cs3_weight != DEFAULT_CS3_WEIGHT and control_signal is not None:
+        cs3 = control_signal == 3
+        if cs3_weight <= np.sqrt(torch.finfo(w_gaze.dtype).max):
+            w_gaze = torch.where(cs3, w_gaze * cs3_weight, w_gaze)
+        elif (cs3 & (w_gaze != 0)).any():
+            # Divide both numerator and denominator by the same factor before summing.
+            w_gaze = torch.where(cs3, w_gaze, w_gaze * (1.0 / cs3_weight))
+            gaze_eps /= cs3_weight
     per_elem_gaze = F.smooth_l1_loss(pred, target, beta=1.0, reduction="none").mean(dim=-1)
-    loss_gaze = (per_elem_gaze * w_gaze).sum() / (w_gaze.sum() + 1e-6)
+    loss_gaze = (per_elem_gaze * w_gaze).sum() / (w_gaze.sum() + gaze_eps)
 
     dp = pred[:, 1:] - pred[:, :-1]
     dt = target[:, 1:] - target[:, :-1]
@@ -280,8 +292,8 @@ def predict_stream_zeroshot(
     model.eval()
     x_full = torch.from_numpy(rec.features).unsqueeze(0).to(device)
     chunk_len = frames_per_chunk(chunk_sec, rec.fs)
-    overlap_len = int(round(overlap_sec * rec.fs))
     n = x_full.shape[1]
+    overlap_len = int(round(min(overlap_sec, n / rec.fs) * rec.fs))
     preds = []
 
     t0 = time.perf_counter()
@@ -343,8 +355,8 @@ def predict_stream_online_tta(
 
     x_full = torch.from_numpy(rec.features).unsqueeze(0).to(device)
     chunk_len = frames_per_chunk(chunk_sec, rec.fs)
-    overlap_len = int(round(overlap_sec * rec.fs))
     n = x_full.shape[1]
+    overlap_len = int(round(min(overlap_sec, n / rec.fs) * rec.fs))
     preds = []
 
     t0 = time.perf_counter()
@@ -445,6 +457,8 @@ def train_one_fold(
     model = build_model(args, in_channels, vel_slice=train_records[0].vel_slice).to(device)
     lambda_drift = getattr(args, "lambda_drift", 0.1)
     val_chunk_sec = getattr(args, "tta_chunk_sec", TTA_CHUNK_SEC)
+    overlap_sec = getattr(args, "overlap_sec", OVERLAP_SEC)
+    cs3_weight = getattr(args, "cs3_weight", DEFAULT_CS3_WEIGHT)
     use_ema = args.ema_decay > 0.0
     ema_model = copy.deepcopy(model).to(device) if use_ema else None
 
@@ -477,7 +491,7 @@ def train_one_fold(
         t_ep = time.perf_counter()
         model.train()
         total_loss = 0.0
-        for xb, yb, _, drift_b, steady_b, *late in train_loader:
+        for xb, yb, cs_b, drift_b, steady_b, *late in train_loader:
             xb = xb.to(device)
             yb = yb.to(device)
             drift_b = drift_b.to(device)
@@ -489,6 +503,8 @@ def train_one_fold(
                 pred, yb, aux, drift_b, steady_b, lambda_drift=lambda_drift,
                 late_transition_mask=late[0].to(device) if late else None,
                 late_transition_weight=late_transition_weight,
+                control_signal=cs_b.to(device) if cs3_weight != DEFAULT_CS3_WEIGHT else cs_b,
+                cs3_weight=cs3_weight,
             )
             loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=2.0)
@@ -502,7 +518,7 @@ def train_one_fold(
         val_ms = []
         for vr in val_records:
             vp, _ = predict_stream_zeroshot(
-                eval_model, vr, device, chunk_sec=val_chunk_sec, geom_norm=args.geom_norm
+                eval_model, vr, device, chunk_sec=val_chunk_sec, overlap_sec=overlap_sec, geom_norm=args.geom_norm
             )
             val_ms.append(compute_metrics(vp, vr.targets, vr.control_signal, vr.steady_mask))
 
@@ -596,6 +612,10 @@ def main() -> None:
         "--late_transition_weight", type=float, default=None,
         help="Gaze loss weight on the second half of the reaction-time window (disabled by default)",
     )
+    parser.add_argument(
+        "--cs3_weight", type=float,
+        help=f"Training gaze loss multiplier for CS=3 (default {DEFAULT_CS3_WEIGHT}, inherited on replay)",
+    )
     parser.add_argument("--downsample", type=int, default=4, help="Downsample factor from 256 Hz (4 -> 64 Hz)")
     parser.add_argument("--win_sec", type=float, default=8.0, help="Training window length in seconds")
     parser.add_argument("--stride_sec", type=float, default=2.0, help="Training window stride in seconds")
@@ -610,6 +630,10 @@ def main() -> None:
     parser.add_argument("--tta_lr", type=float, default=2e-4)
     parser.add_argument("--tta_steps", type=int, default=1)
     parser.add_argument("--tta_chunk_sec", type=float, default=TTA_CHUNK_SEC, help="Output chunk length in seconds")
+    parser.add_argument(
+        "--overlap_sec", type=float,
+        help=f"Past context per prediction chunk in seconds (default {OVERLAP_SEC}, inherited unless overridden on replay)",
+    )
     parser.add_argument("--warmup_chunks", type=int, default=4, help="Initial chunks with moment updates only")
     parser.add_argument("--anchor_weight", type=float, default=0.1)
     parser.add_argument("--pullback_alpha", type=float, default=0.05)
@@ -659,6 +683,7 @@ def main() -> None:
     save_dir = Path(args.save_dir).resolve()
     ckpt_dir = args.ckpt_dir.resolve() if args.ckpt_dir is not None else None
     source_manifest = None
+    source_config = {}
     if ckpt_dir is not None:
         if ckpt_dir == save_dir:
             parser.error("Replay must use a separate --save_dir to preserve the source run.")
@@ -691,6 +716,18 @@ def main() -> None:
         if args.rot_deg != 8.0 and args.rot_deg != source_rot_deg:
             parser.error("--rot_deg must match the checkpoint's training rotation during replay.")
         args.rot_deg = source_rot_deg
+
+    source_cs3_weight = source_config.get("cs3_weight", DEFAULT_CS3_WEIGHT)
+    if args.cs3_weight is None:
+        args.cs3_weight = source_cs3_weight
+    if args.overlap_sec is None:
+        args.overlap_sec = source_config.get("overlap_sec", OVERLAP_SEC)
+    for option in ("overlap_sec", "cs3_weight"):
+        value = getattr(args, option)
+        if not np.isfinite(value) or value < 0.0:
+            parser.error(f"--{option} must be finite and non-negative.")
+    if source_manifest is not None and args.cs3_weight != source_cs3_weight:
+        parser.error("--cs3_weight must match the checkpoint's training weight during replay.")
 
     default_scale = "fixed" if args.tta_mode == "none" else "adaptive"
     source_scale_mode = source_manifest["source_scale_mode"] if source_manifest else args.scale_mode or default_scale
@@ -744,7 +781,12 @@ def main() -> None:
     frontend_tag = "" if args.frontend == "hpf" else f"_{args.frontend}"
     late_tag = "" if args.late_transition_weight is None else f"_ltw-{args.late_transition_weight}"
     rot_tag = "" if args.rot_deg == 8.0 else f"_rot-{args.rot_deg:g}"
-    csv_path = save_dir / f"loso_{args.model}_tta-{args.tta_mode}{geom_tag}{mask_tag}{frontend_tag}{late_tag}{rot_tag}.csv"
+    overlap_tag = "" if args.overlap_sec == OVERLAP_SEC else f"_ov-{args.overlap_sec:g}"
+    cs3_tag = "" if args.cs3_weight == DEFAULT_CS3_WEIGHT else f"_cs3-{args.cs3_weight:g}"
+    csv_path = save_dir / (
+        f"loso_{args.model}_tta-{args.tta_mode}{geom_tag}{mask_tag}{frontend_tag}{late_tag}{rot_tag}"
+        f"{overlap_tag}{cs3_tag}.csv"
+    )
     manifest_path = save_dir / "manifest.json"
     manifest = {
         "format_version": 1,
@@ -835,6 +877,7 @@ def main() -> None:
             tta_mode=args.tta_mode,
             source_stats=source_stats,
             chunk_sec=args.tta_chunk_sec,
+            overlap_sec=args.overlap_sec,
             tta_lr=args.tta_lr,
             tta_steps=args.tta_steps,
             anchor_weight=args.anchor_weight,
