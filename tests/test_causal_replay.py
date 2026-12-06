@@ -16,8 +16,8 @@ import torch
 import torch.nn.functional as F
 
 from data.dataset import (
-    EOGWindowDataset, SubjectRecord, causal_online_scale_norm_huber, compute_late_transition_mask,
-    compute_steady_mask, load_subject_record, soft_blink_compress,
+    EOGWindowDataset, SubjectRecord, causal_highpass_butter, causal_lowpass, causal_online_scale_norm_huber,
+    compute_late_transition_mask, compute_steady_mask, load_subject_record, soft_blink_compress,
 )
 from models.fs_mamba_v1 import FSMambaV1, MultiScaleFastTCN
 from models.fs_mamba_v2 import FSMambaV2
@@ -416,6 +416,191 @@ class FeatureLayoutTests(unittest.TestCase):
                 expected[:, 1:6:2] += pulse[:, None]
                 expected[1:, 7] += np.diff(pulse) * 6.4
                 np.testing.assert_array_equal(augmented, expected)
+
+
+class VerticalCommonModeTests(unittest.TestCase):
+    def test_vcm_controls_add_the_same_channel_without_moving_velocity_or_pose(self):
+        rng = np.random.default_rng(430)
+        t = np.arange(1025) / 256.0
+        raw = rng.normal(0.0, 8.0, (4, len(t))).astype(np.float32)
+        raw[:2] += 130.0 * np.sin(2.0 * np.pi * 2.0 * t)
+        targets = np.vstack([t, -t])
+        control = np.ones(len(t))
+        control[-1] = 30
+        pose = np.vstack([2.0 * t, -t, np.cos(t)])
+        raw_common_mode = (0.5 * (raw[0, :-1].astype(np.float64) + raw[1, :-1])).astype(np.float32)[:, None]
+        filtered = causal_lowpass(raw_common_mode, fs=256, cutoff_hz=15)[::4]
+        expected_vcm = causal_highpass_butter(filtered, fs=64, cutoff_hz=0.5) / 150.0
+
+        with TemporaryDirectory() as temporary:
+            folder = Path(temporary) / "S1"
+            write_subject(folder, raw, targets, control)
+            savemat(folder / "Head_Pose.mat", {"Head_Pose": pose})
+            for use_head_pose in (False, True):
+                with self.subTest(use_head_pose=use_head_pose):
+                    options = dict(
+                        frontend="dso_asym_8ch", scale_mode="fixed", blink_suppress=False, use_head_pose=use_head_pose,
+                    )
+                    none, zero, causal = (
+                        load_subject_record(folder, "S1", vcm_mode=mode, **options)
+                        for mode in ("none", "zero", "causal")
+                    )
+                    self.assertEqual(none.features.shape, (256, 14 if use_head_pose else 8))
+                    self.assertEqual(zero.features.shape, (256, none.features.shape[-1] + 1))
+                    self.assertEqual(causal.features.shape, zero.features.shape)
+                    self.assertEqual((none.vel_slice, zero.vel_slice, causal.vel_slice), ((6, 8),) * 3)
+                    for record in (zero, causal):
+                        np.testing.assert_array_equal(record.features[:, :8], none.features[:, :8])
+                        np.testing.assert_array_equal(record.features[:, 9:], none.features[:, 8:])
+                    np.testing.assert_array_equal(zero.features[:, 8], np.zeros(256, dtype=np.float32))
+                    np.testing.assert_array_equal(causal.features[:, 8:9], expected_vcm)
+                    self.assertGreater(np.max(np.abs(expected_vcm)), 0.1)
+                    counts = []
+                    for record in (zero, causal):
+                        model = FSMambaV2(
+                            in_channels=record.features.shape[-1], vel_slice=record.vel_slice, force_pytorch=True,
+                        )
+                        counts.append(sum(param.numel() for param in model.parameters()))
+                    self.assertEqual(counts[0], counts[1])
+
+    def test_vcm_features_and_predictions_are_prefix_causal_and_label_independent(self):
+        rng = np.random.default_rng(431)
+        cut_frames = 320  # Complete 0.5-second output chunks, past the 4-second overlap.
+        cut_raw = 4 * cut_frames
+        t = np.arange(1537) / 256.0
+        raw = rng.normal(0.0, 10.0, (4, len(t))).astype(np.float32)
+        raw[:2] += 110.0 * np.sin(2.0 * np.pi * 1.7 * t)
+        targets = np.vstack([np.floor(t), np.floor(t / 2)])
+        control = np.ones(len(t))
+        control[-1] = 30
+        truncated_control = control[:cut_raw + 1].copy()
+        truncated_control[-1] = 30
+        corrupted = raw.copy()
+        corrupted[:2, cut_raw:] += 1e6
+        changed_targets = rng.normal(0.0, 15.0, targets.shape)
+        changed_control = np.where(control == 30, 30, 3)
+
+        with TemporaryDirectory() as temporary:
+            folder = Path(temporary) / "S1"
+            options = dict(frontend="dso_asym_8ch", scale_mode="adaptive", vcm_mode="causal")
+            write_subject(folder, raw, targets, control)
+            original = load_subject_record(folder, "S1", **options)
+            write_subject(folder, raw[:, :cut_raw + 1], targets[:, :cut_raw + 1], truncated_control)
+            truncated = load_subject_record(folder, "S1", **options)
+            write_subject(folder, corrupted, targets, control)
+            perturbed = load_subject_record(folder, "S1", **options)
+            write_subject(folder, raw, changed_targets, changed_control)
+            relabeled = load_subject_record(folder, "S1", **options)
+
+        prefix = original.features[:cut_frames].view(np.uint32)
+        np.testing.assert_array_equal(truncated.features.view(np.uint32), prefix)
+        np.testing.assert_array_equal(perturbed.features[:cut_frames].view(np.uint32), prefix)
+        np.testing.assert_array_equal(relabeled.features.view(np.uint32), original.features.view(np.uint32))
+        self.assertGreater(np.max(np.abs(perturbed.features[cut_frames:, 8] - original.features[cut_frames:, 8])), 0.1)
+        self.assertFalse(np.array_equal(relabeled.steady_mask, original.steady_mask))
+
+        model = FSMambaV2(
+            in_channels=9, d_model=16, n_slow_layers=1, d_state=8, vel_slice=original.vel_slice, force_pytorch=True,
+        ).eval()
+        for full_stream in (False, True):
+            with self.subTest(full_stream=full_stream):
+                options = {"tta_mode": "stat", "chunk_sec": 0.5, "overlap_sec": 4.0, "full_stream": full_stream}
+                expected, _ = predict_stream_online_tta(model, original, CPU, **options)
+                short, _ = predict_stream_online_tta(model, truncated, CPU, **options)
+                changed, _ = predict_stream_online_tta(model, perturbed, CPU, **options)
+                labels, _ = predict_stream_online_tta(model, relabeled, CPU, **options)
+                self.assertTrue(np.isfinite(expected).all())
+                if full_stream:
+                    # The shorter full scan can select a different kernel reduction order.
+                    np.testing.assert_allclose(short, expected[:cut_frames], rtol=1e-5, atol=1e-6)
+                else:
+                    np.testing.assert_array_equal(short.view(np.uint32), expected[:cut_frames].view(np.uint32))
+                np.testing.assert_array_equal(changed[:cut_frames].view(np.uint32), expected[:cut_frames].view(np.uint32))
+                np.testing.assert_array_equal(labels.view(np.uint32), expected.view(np.uint32))
+
+
+class GainAugmentationTests(unittest.TestCase):
+    def test_zero_gain_preserves_legacy_random_sequence_and_output(self):
+        x = np.broadcast_to(np.arange(1, 9, dtype=np.float32) / 100, (32, 8)).copy()
+        seed = 432
+        legacy_rng = np.random.RandomState(seed)
+        legacy_rng.uniform(-8.0, 8.0)
+        legacy_rng.normal(0.0, 0.25, size=(1, 2))  # Drift offset
+        legacy_rng.normal(0.0, 0.25, size=(1, 2))  # Drift slope
+        legacy_rng.normal(0.0, 0.125, size=(1, 2))  # Drift sinusoid
+        legacy_rng.uniform(0.0, 2.0 * np.pi, size=(1, 2))
+        next_legacy_draw = legacy_rng.random_sample(8)
+
+        state = np.random.get_state()
+        outputs = []
+        try:
+            for options in ({}, {"gain_aug": 0.0}):
+                np.random.seed(seed)
+                dataset = EOGWindowDataset([], mask_aug=False, **options)
+                augmented, drift = dataset._apply_augmentation(x, 64.0, n_qdc_scales=3)
+                outputs.append((augmented, drift))
+                np.testing.assert_array_equal(np.random.random_sample(8), next_legacy_draw)
+        finally:
+            np.random.set_state(state)
+        for implicit, explicit in zip(*outputs, strict=True):
+            np.testing.assert_array_equal(implicit.view(np.uint32), explicit.view(np.uint32))
+
+    def test_gain_scales_each_axis_and_causal_vcm_preserving_pose_and_labels(self):
+        x = np.broadcast_to(np.arange(1, 16, dtype=np.float32) / 100, (32, 15)).copy()
+        targets = np.arange(64, dtype=np.float32).reshape(32, 2)
+        control = np.tile(np.array([1, 2, 3, 1]), 8)
+        steady = control == 1
+        record = replace(
+            synthetic_record(x), targets=targets, control_signal=control, steady_mask=steady,
+            n_qdc_scales=3, vcm_mode="causal",
+        )
+        dataset = EOGWindowDataset([record], win_sec=0.5, augment=True, mask_aug=False, rot_deg=0.0, gain_aug=0.2)
+        gains = np.array([0.85, 1.15], dtype=np.float32)
+        offset = np.array([[0.2, -0.1]], dtype=np.float32)
+        zero = np.zeros_like(offset)
+        with (
+            patch("data.dataset.np.random.uniform", side_effect=[gains, zero]) as uniform,
+            patch("data.dataset.np.random.normal", side_effect=[offset, zero, zero]),
+        ):
+            augmented, actual_targets, actual_control, drift, actual_steady = dataset[0]
+        self.assertEqual(uniform.call_args_list[0].args, (0.8, 1.2))
+        self.assertEqual(uniform.call_args_list[0].kwargs, {"size": 2})
+
+        expected = x.copy()
+        expected[:, 0:8:2] *= gains[0]
+        expected[:, 1:8:2] *= gains[1]
+        expected[:, 8] *= gains[1]
+        for start, drift_gain in ((0, 1.0), (2, 0.45), (4, 0.15)):
+            expected[:, start:start + 2] += drift_gain * offset
+        np.testing.assert_array_equal(augmented.numpy(), expected)
+        np.testing.assert_array_equal(actual_targets.numpy(), targets)
+        np.testing.assert_array_equal(actual_control.numpy(), control)
+        np.testing.assert_array_equal(actual_steady.numpy(), steady.astype(np.float32))
+        np.testing.assert_array_equal(drift.numpy(), np.broadcast_to(offset, (32, 2)))
+
+    def test_zero_vcm_stays_zero_during_span_noise_and_blink_augmentation(self):
+        x = np.full((32, 9), 0.1, dtype=np.float32)
+        x[:, 8] = 0.0
+        zero = np.zeros((1, 2), dtype=np.float32)
+        noise = np.full((16, 9), 0.05, dtype=np.float32)
+        for mode in ("zero", "causal"):
+            with (
+                self.subTest(mode=mode),
+                patch("data.dataset.np.random.rand", side_effect=[0.0, 0.95, 0.0]),
+                patch("data.dataset.np.random.randint", side_effect=[1, 4]),
+                patch("data.dataset.np.random.uniform", side_effect=[zero, 0.25, 0.2, 24.0, 2.0]),
+                patch("data.dataset.np.random.normal", side_effect=[zero, zero, zero, noise]),
+                patch("data.dataset.np.random.choice", return_value=1.0),
+            ):
+                dataset = EOGWindowDataset([], mask_aug=True, rot_deg=0.0)
+                augmented, _ = dataset._apply_augmentation(x, 64.0, n_qdc_scales=3, vcm_mode=mode)
+                np.testing.assert_array_equal(augmented[4:20, 0], noise[:, 0])
+                self.assertAlmostEqual(float(augmented[24, 1]), 2.1, places=6)
+                if mode == "zero":
+                    np.testing.assert_array_equal(augmented[:, 8], np.zeros(32, dtype=np.float32))
+                else:
+                    self.assertAlmostEqual(float(augmented[24, 8]), 1.6, places=6)
+                    self.assertGreater(float(augmented[4, 8]), 0.0)
 
 
 class V3ArchitectureTests(unittest.TestCase):
@@ -897,6 +1082,8 @@ class CLIReplayTests(unittest.TestCase):
             self.assertIs(source_manifest["config"].pop("full_stream"), False)
             self.assertEqual(source_manifest["config"].pop("gaze_loss"), "smooth_l1")
             self.assertEqual(source_manifest["config"].pop("v_axis_weight"), 1.0)
+            self.assertEqual(source_manifest["config"].pop("gain_aug"), 0.0)
+            self.assertEqual(source_manifest["config"].pop("vcm_mode"), "none")
             source_manifest_path.write_text(json.dumps(source_manifest))
 
             for mode, directory, extra_args in (
@@ -917,6 +1104,8 @@ class CLIReplayTests(unittest.TestCase):
                 self.assertIs(manifest["config"]["full_stream"], False)
                 self.assertEqual(manifest["config"]["gaze_loss"], "smooth_l1")
                 self.assertEqual(manifest["config"]["v_axis_weight"], 1.0)
+                self.assertEqual(manifest["config"]["gain_aug"], 0.0)
+                self.assertEqual(manifest["config"]["vcm_mode"], "none")
                 self.assertEqual(manifest["metrics_csv"], f"loso_fs_mamba_v2_tta-{mode}.csv")
                 self.assertEqual(manifest["source_scale_mode"], "adaptive")
                 self.assertEqual(manifest["eval_scale_mode"], "fixed" if mode == "none" else "adaptive")
@@ -1215,6 +1404,48 @@ class CLIReplayTests(unittest.TestCase):
                     )
                     self.assertIn(flag, error)
             self.assertEqual(fold_protocols[0], fold_protocols[1])
+
+    def test_gain_and_vcm_replay_inherit_source_settings_and_reject_mismatches(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base_args = self.tiny_loso_args(root)
+            train_dir, replay_dir = root / "train", root / "replay"
+            recipe = (
+                "--frontend", "dso_asym_8ch", "--tta_mode", "stat",
+                "--rt_ms", "125", "--win_sec", "0.75", "--stride_sec", "0.5",
+            )
+            self.run_cli(
+                base_args, *recipe, "--gain_aug", "0.2", "--vcm_mode", "causal", "--save_dir", str(train_dir),
+            )
+            replay = ("--eval_only", "--ckpt_dir", str(train_dir))
+            self.run_cli(base_args, *recipe, *replay, "--save_dir", str(replay_dir))
+            source = json.loads((train_dir / "manifest.json").read_text())
+            replayed = json.loads((replay_dir / "manifest.json").read_text())
+            self.assertEqual(source["config"]["win_sec"], 0.75)
+            self.assertEqual(source["config"]["stride_sec"], 0.5)
+            self.assertEqual(replayed["replay_of"], str(train_dir.resolve()))
+            for directory, manifest in ((train_dir, source), (replay_dir, replayed)):
+                self.assertTrue(manifest["complete"])
+                self.assertEqual(manifest["config"]["gain_aug"], 0.2)
+                self.assertEqual(manifest["config"]["vcm_mode"], "causal")
+                self.assertEqual(manifest["metrics_csv"], "loso_fs_mamba_v2_tta-stat_dso_asym_8ch_gaug-0.2_vcm-causal.csv")
+                self.assertTrue((directory / manifest["metrics_csv"]).is_file())
+            for sid, fold in source["folds"].items():
+                replay_fold = replayed["folds"][sid]
+                self.assertEqual(replay_fold["checkpoint"], fold["checkpoint"])
+                with (
+                    np.load(train_dir / fold["predictions"]) as original,
+                    np.load(replay_dir / replay_fold["predictions"]) as restored,
+                ):
+                    np.testing.assert_array_equal(restored["pred"].view(np.uint32), original["pred"].view(np.uint32))
+
+            for option, mismatch in (("--gain_aug", "0"), ("--vcm_mode", "zero")):
+                with self.subTest(option=option):
+                    error = self.run_cli(
+                        base_args, *recipe, *replay, option, mismatch, "--save_dir", str(root / "invalid"),
+                        expected_status=2,
+                    )
+                    self.assertIn(f"{option} must match the checkpoint", error)
 
     def run_cli(self, base_args, *extra_args, expected_status=0):
         env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")

@@ -14,6 +14,7 @@ from torch.utils.data import Dataset
 
 
 FRONTEND_MODES = ("hpf", "dso_6ch", "dso_8ch", "dso_asym_8ch")
+VCM_MODES = ("none", "zero", "causal")
 DSO_FREQUENCIES_HZ = {"dso_6ch": (0.008, 0.025), "dso_8ch": (0.004, 0.012, 0.035)}
 DSO_ASYM_FREQUENCIES_HZ = {"h": (0.004, 0.012, 0.035), "v": (0.008, 0.025, 0.060)}
 DSO_DEFAULT_THETA = 3.5
@@ -61,7 +62,7 @@ def resolve_dso_settings(
 @dataclass
 class SubjectRecord:
     subject_id: str
-    features: np.ndarray        # (N, C) float32: [QDC H/V pairs, velocity H/V, optional head pose]
+    features: np.ndarray        # (N, C) float32: [QDC H/V pairs, velocity H/V, optional VCM and head pose]
     targets: np.ndarray         # (N, 2) float32, [horizontal_deg, vertical_deg]
     control_signal: np.ndarray  # (N,) int64, 1=saccade1, 2=saccade2, 3=blink
     steady_mask: np.ndarray     # (N,) bool, True when >= rt_ms after any target jump
@@ -70,6 +71,7 @@ class SubjectRecord:
     dist_screen: float
     n_qdc_scales: int = 2
     use_velocity: bool = True
+    vcm_mode: str = "none"
 
     @property
     def vel_slice(self) -> Optional[Tuple[int, int]]:
@@ -192,6 +194,7 @@ def load_subject_record(
     dso_f_slow: Optional[float] = None,
     dso_f_fast: Optional[float] = None,
     dso_theta: Optional[float] = None,
+    vcm_mode: str = "none",
 ) -> SubjectRecord:
     """Load and causally preprocess a University of Malta EOG subject.
 
@@ -199,6 +202,8 @@ def load_subject_record(
     division by 150, fixed-step Huber EMA (fixed_ema), and variable-step Huber EMA
     (adaptive).
     """
+    if vcm_mode not in VCM_MODES:
+        raise ValueError(f"Unknown vcm_mode {vcm_mode!r}; expected {', '.join(VCM_MODES)}.")
     dso_settings = resolve_dso_settings(frontend, dso_f_slow, dso_f_fast, dso_theta)
     if scale_mode is None:
         scale_mode = "adaptive" if online_scale_norm else "fixed"
@@ -271,6 +276,21 @@ def load_subject_record(
         vel = np.clip(vel, -10.0, 10.0)
         feat_list.append(vel)
 
+    if vcm_mode == "zero":
+        feat_list.append(np.zeros((len(bipolar), 1), dtype=np.float32))
+    elif vcm_mode == "causal":
+        v_cm = (0.5 * (eog[0].astype(np.float64) + eog[1])).astype(np.float32)[:, None]
+        if lowpass_hz is not None and lowpass_hz > 0:
+            v_cm = causal_lowpass(v_cm, fs=raw_fs, cutoff_hz=lowpass_hz, order=2)
+        if downsample > 1:
+            v_cm = v_cm[::downsample]
+        v_cm = causal_highpass_butter(v_cm, fs=fs, cutoff_hz=0.5, order=2)
+        if scale_mode == "fixed":
+            v_cm = v_cm / 150.0
+        else:
+            v_cm = scale_huber(v_cm, fs=fs, variable_step=scale_mode == "adaptive")
+        feat_list.append(soft_blink_compress(v_cm, limit=6.0) if blink_suppress else v_cm)
+
     if use_head_pose:
         hp_path = os.path.join(subject_dir, "Head_Pose.mat")
         if os.path.exists(hp_path):
@@ -296,6 +316,7 @@ def load_subject_record(
         dist_screen=dist_val,
         n_qdc_scales=len(qdc),
         use_velocity=use_velocity,
+        vcm_mode=vcm_mode,
     )
 
 
@@ -316,6 +337,7 @@ def load_all_subjects(
     dso_f_slow: Optional[float] = None,
     dso_f_fast: Optional[float] = None,
     dso_theta: Optional[float] = None,
+    vcm_mode: str = "none",
 ) -> Dict[str, SubjectRecord]:
     """Load all subject folders (S1, S2, ...) sorted numerically."""
     subj_dirs = sorted(
@@ -344,12 +366,13 @@ def load_all_subjects(
             dso_f_slow=dso_f_slow,
             dso_f_fast=dso_f_fast,
             dso_theta=dso_theta,
+            vcm_mode=vcm_mode,
         )
     return records
 
 
 class EOGWindowDataset(Dataset):
-    """Sliding-window dataset with physics-informed drift/rotation & perturbation-mask augmentation."""
+    """Sliding-window dataset with physics-informed EOG augmentation."""
 
     def __init__(
         self,
@@ -362,12 +385,16 @@ class EOGWindowDataset(Dataset):
         rot_deg: float = 8.0,
         *,
         late_transition_masks: Optional[List[np.ndarray]] = None,
+        gain_aug: float = 0.0,
     ):
+        if not 0.0 <= gain_aug < 1.0:
+            raise ValueError("gain_aug must satisfy 0.0 <= gain_aug < 1.0.")
         self.records = records
         self.augment = augment
         self.mask_aug = mask_aug
         self.drift_std = drift_std
         self.rot_deg = rot_deg
+        self.gain_aug = gain_aug
         self.late_transition_masks = late_transition_masks
         self.samples: List[Tuple[int, int, int]] = []
 
@@ -382,15 +409,17 @@ class EOGWindowDataset(Dataset):
         return len(self.samples)
 
     def _apply_augmentation(
-        self, x: np.ndarray, fs: float, *, n_qdc_scales: int = 2, use_velocity: bool = True
+        self, x: np.ndarray, fs: float, *, n_qdc_scales: int = 2, use_velocity: bool = True,
+        vcm_mode: str = "none",
     ) -> Tuple[np.ndarray, np.ndarray]:
-        """Inject synthetic drift, electrode rotation, and 3 EOG physics-aware perturbation masks."""
+        """Apply rotation, axis gain, baseline drift and transient perturbations."""
         L, C = x.shape
         x_aug = x.copy()
         t = np.linspace(0.0, 1.0, L, dtype=np.float32)[:, None]
         qdc_pairs = [slice(start, start + 2) for start in range(0, 2 * min(n_qdc_scales, C // 2), 2)]
         velocity_start = 2 * n_qdc_scales
         has_velocity = use_velocity and C >= velocity_start + 2
+        vcm_index = velocity_start + 2 * has_velocity
 
         # 1. Small-angle electrode crosstalk rotation across all EOG H/V pairs
         if self.rot_deg > 0.0:
@@ -402,6 +431,15 @@ class EOGWindowDataset(Dataset):
             if has_velocity:
                 vel = slice(velocity_start, velocity_start + 2)
                 x_aug[:, vel] = x_aug[:, vel] @ rot.T
+
+        if self.gain_aug > 0.0:
+            axis_gain = np.random.uniform(1.0 - self.gain_aug, 1.0 + self.gain_aug, size=2).astype(np.float32)
+            for pair in qdc_pairs:
+                x_aug[:, pair] *= axis_gain
+            if has_velocity:
+                x_aug[:, velocity_start:velocity_start + 2] *= axis_gain
+            if vcm_mode == "causal":
+                x_aug[:, vcm_index] *= axis_gain[1]
 
         # 2. Synthetic slow baseline drift, attenuated in faster QDC streams.
         offset = np.random.normal(0.0, self.drift_std, size=(1, 2)).astype(np.float32)
@@ -444,7 +482,12 @@ class EOGWindowDataset(Dataset):
                     dpulse[1:] = (pulse[1:] - pulse[:-1]) * (fs / 10.0)
                     vertical_velocity = velocity_start + 1
                     x_aug[:, vertical_velocity] = np.clip(x_aug[:, vertical_velocity] + dpulse, -10.0, 10.0)
+                if vcm_mode == "causal":
+                    x_aug[:, vcm_index] = np.clip(x_aug[:, vcm_index] + 0.8 * pulse, -6.0, 6.0)
 
+        if vcm_mode == "zero":
+            # Preserve the control channel even when span masking writes noise to every column.
+            x_aug[:, vcm_index] = 0.0
         return x_aug, syn_drift
 
     def __getitem__(self, idx: int):
@@ -457,7 +500,7 @@ class EOGWindowDataset(Dataset):
 
         if self.augment:
             x, syn_drift = self._apply_augmentation(
-                x, rec.fs, n_qdc_scales=rec.n_qdc_scales, use_velocity=rec.use_velocity
+                x, rec.fs, n_qdc_scales=rec.n_qdc_scales, use_velocity=rec.use_velocity, vcm_mode=rec.vcm_mode,
             )
         else:
             syn_drift = np.zeros((len(y), 2), dtype=np.float32)

@@ -22,6 +22,7 @@ from torch.utils.data import DataLoader
 from data.dataset import (
     FRONTEND_MODES,
     QDC_DRIFT_GAINS,
+    VCM_MODES,
     EOGWindowDataset,
     SubjectRecord,
     compute_late_transition_mask,
@@ -536,6 +537,7 @@ def train_one_fold(
         mask_aug=not args.no_mask_aug,
         rot_deg=args.rot_deg,
         late_transition_masks=late_transition_masks,
+        gain_aug=getattr(args, "gain_aug", 0.0),
     )
     train_loader = DataLoader(train_ds, batch_size=args.batch_size, shuffle=True, drop_last=False)
 
@@ -652,11 +654,20 @@ def code_identity() -> dict:
 def source_stats_code_matches(source_hashes: dict, current_hashes: dict, model: str) -> bool:
     if source_hashes == current_hashes:
         return True
+
+    # Before gain/VCM support, the default preprocessing and source moments were identical.
+    legacy_hashes = {
+        **current_hashes,
+        "train_loso.py": "4ea33a170a256784e7015d694209e31f40c71fdfbff72f1b6aba4e7904b5cb25",
+        "data/dataset.py": "cbf4ce548f48845f572b3ab6de9a0ff2b9c0361f3e540dcbb60cd4fba685ee0d",
+    }
+    if source_hashes == legacy_hashes:
+        return True
     if model == "fs_mamba_v3":
         return False
 
-    # c9f4521 uses the same source-statistics routine, preprocessing and legacy models.
-    legacy_hashes = {path: digest for path, digest in current_hashes.items() if path != "models/fs_mamba_v3.py"}
+    # c9f4521 predates the V3 source file.
+    del legacy_hashes["models/fs_mamba_v3.py"]
     legacy_hashes["train_loso.py"] = "ff10a36330847573fd2d7eedb39c493259b5a016a1346a123fc847219eed4d60"
     return source_hashes == legacy_hashes
 
@@ -672,6 +683,10 @@ def main() -> None:
         "--v3_no_observer_slow", action="store_true", help="Use the original slow Mamba blocks with fs_mamba_v3",
     )
     parser.add_argument("--frontend", choices=FRONTEND_MODES, default="hpf", help="Causal EOG frontend")
+    parser.add_argument(
+        "--vcm_mode", choices=VCM_MODES,
+        help="Append a zero or causal high-pass vertical common-mode channel (default none, inherited on replay)",
+    )
     parser.add_argument("--dso_f_slow", type=float, help="Override the slowest symmetric DSO leak frequency (Hz)")
     parser.add_argument("--dso_f_fast", type=float, help="Override the fastest symmetric DSO leak frequency (Hz)")
     parser.add_argument("--dso_theta", type=float, help="Override the DSO velocity-gate threshold multiplier")
@@ -681,6 +696,10 @@ def main() -> None:
     parser.add_argument("--geom_norm", action="store_true", help="Normalize gaze targets using Dist_screen")
     parser.add_argument("--no_mask_aug", action="store_true", help="Disable physics-aware perturbation masks during training (for ablation)")
     parser.add_argument("--rot_deg", type=float, default=8.0, help="Max random EOG H/V crosstalk rotation augmentation in degrees (0 to disable)")
+    parser.add_argument(
+        "--gain_aug", type=float,
+        help="Training H/V gain perturbation half-range (default 0.0, inherited on replay)",
+    )
     parser.add_argument("--ema_decay", type=float, default=0.985, help="EMA weight smoothing decay (0 to disable)")
     parser.add_argument("--num_val", type=int, default=1, help="Number of held-out training subjects for validation")
     parser.add_argument("--use_head_pose", action="store_true", help="Include Head_Pose features (for Dataset_NonStationary)")
@@ -818,6 +837,12 @@ def main() -> None:
     source_cs3_weight = source_config.get("cs3_weight", DEFAULT_CS3_WEIGHT)
     if args.cs3_weight is None:
         args.cs3_weight = source_cs3_weight
+    source_gain_aug = source_config.get("gain_aug", 0.0)
+    if args.gain_aug is None:
+        args.gain_aug = source_gain_aug
+    source_vcm_mode = source_config.get("vcm_mode", "none")
+    if args.vcm_mode is None:
+        args.vcm_mode = source_vcm_mode
     source_gaze_loss = source_config.get("gaze_loss", "smooth_l1")
     if args.gaze_loss is None:
         args.gaze_loss = source_gaze_loss
@@ -832,6 +857,13 @@ def main() -> None:
         value = getattr(args, option)
         if not np.isfinite(value) or value < 0.0:
             parser.error(f"--{option} must be finite and non-negative.")
+    if (
+        not isinstance(args.gain_aug, (int, float)) or isinstance(args.gain_aug, bool)
+        or not 0.0 <= args.gain_aug < 1.0
+    ):
+        parser.error("--gain_aug must satisfy 0.0 <= gain_aug < 1.0.")
+    if args.vcm_mode not in VCM_MODES:
+        parser.error(f"--vcm_mode must be one of {', '.join(VCM_MODES)}.")
     if args.gaze_loss not in GAZE_LOSS_MODES:
         parser.error(f"--gaze_loss must be one of {', '.join(GAZE_LOSS_MODES)}.")
     if (
@@ -845,6 +877,10 @@ def main() -> None:
         parser.error("Use --tta_mode none or stat with --full_stream, or select --no-full_stream.")
     if source_manifest is not None and args.cs3_weight != source_cs3_weight:
         parser.error("--cs3_weight must match the checkpoint's training weight during replay.")
+    if source_manifest is not None and args.gain_aug != source_gain_aug:
+        parser.error("--gain_aug must match the checkpoint's training augmentation during replay.")
+    if source_manifest is not None and args.vcm_mode != source_vcm_mode:
+        parser.error("--vcm_mode must match the checkpoint's input channels during replay.")
     if source_manifest is not None and args.gaze_loss != source_gaze_loss:
         parser.error("--gaze_loss must match the checkpoint's training loss during replay.")
     if source_manifest is not None and args.v_axis_weight != source_v_axis_weight:
@@ -871,6 +907,7 @@ def main() -> None:
         dso_f_slow=args.dso_f_slow,
         dso_f_fast=args.dso_f_fast,
         dso_theta=args.dso_theta,
+        vcm_mode=args.vcm_mode,
     )
     records = load_all_subjects(**data_options, scale_mode=source_scale_mode)
     test_records = records if eval_scale_mode == source_scale_mode else load_all_subjects(**data_options, scale_mode=eval_scale_mode)
@@ -910,9 +947,11 @@ def main() -> None:
     vw_tag = "" if args.v_axis_weight == DEFAULT_V_AXIS_WEIGHT else f"_vw-{args.v_axis_weight:g}"
     fast_tag = "_no-gated-fast" if args.v3_no_gated_fast else ""
     slow_tag = "_no-observer-slow" if args.v3_no_observer_slow else ""
+    gain_tag = "" if args.gain_aug == 0.0 else f"_gaug-{args.gain_aug:g}"
+    vcm_tag = "" if args.vcm_mode == "none" else f"_vcm-{args.vcm_mode}"
     csv_path = save_dir / (
         f"loso_{args.model}_tta-{args.tta_mode}{geom_tag}{mask_tag}{frontend_tag}{late_tag}{rot_tag}"
-        f"{stream_tag}{cs3_tag}{loss_tag}{vw_tag}{fast_tag}{slow_tag}.csv"
+        f"{stream_tag}{cs3_tag}{loss_tag}{vw_tag}{fast_tag}{slow_tag}{gain_tag}{vcm_tag}.csv"
     )
     manifest_path = save_dir / "manifest.json"
     config = {**vars(args), "ckpt_dir": str(ckpt_dir) if ckpt_dir else None}
