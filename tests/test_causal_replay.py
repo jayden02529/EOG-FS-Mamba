@@ -485,6 +485,47 @@ class LateTransitionTests(unittest.TestCase):
         )
 
 
+    def test_rmse_mix_and_v_axis_weight_match_manual_formula(self):
+        pred = torch.tensor([[[1.2, -0.5], [0.4, 2.3], [-1.1, 0.9]]], dtype=torch.float64, requires_grad=True)
+        target = torch.tensor([[[0.2, 0.5], [0.1, 0.3], [-0.1, -0.6]]], dtype=torch.float64)
+        drift_hat = torch.zeros_like(pred, requires_grad=True)
+        syn_drift = torch.zeros_like(pred)
+        steady = torch.ones((1, 3), dtype=torch.float64)
+
+        w_v_ratio = 1.5
+        axis_w = pred.new_tensor([2.0 / (1.0 + w_v_ratio), 2.0 * w_v_ratio / (1.0 + w_v_ratio)])
+        per_axis = 0.5 * F.smooth_l1_loss(pred, target, beta=0.25, reduction="none") + 0.5 * (pred - target).square()
+        expected_gaze = (per_axis * axis_w).mean(dim=-1).sum() / (steady.sum() + 1e-6)
+        vel = F.smooth_l1_loss(pred.diff(dim=1), target.diff(dim=1), beta=0.5, reduction="none").mean(dim=-1)
+        expected = expected_gaze + 0.15 * (vel.sum() / (2.0 + 1e-6))
+
+        actual = compute_loss(
+            pred, target, {"drift_hat": drift_hat}, syn_drift, steady,
+            gaze_loss="rmse_mix", v_axis_weight=w_v_ratio,
+        )
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    def test_full_stream_is_prefix_causal_and_label_independent(self):
+        rng = np.random.default_rng(77)
+        features = rng.normal(size=(320, 6)).astype(np.float32)
+        record = synthetic_record(features)
+        cut = 211
+        truncated = replace(
+            record, features=features[:cut], targets=record.targets[:cut],
+            control_signal=record.control_signal[:cut], steady_mask=record.steady_mask[:cut],
+        )
+        corrupted = features.copy()
+        corrupted[cut:] = rng.normal(0.0, 10.0, size=corrupted[cut:].shape)
+        perturbed = replace(record, features=corrupted)
+        model = FSMambaV2(d_model=16, n_slow_layers=1, d_state=4, force_pytorch=True).eval()
+
+        expected, _ = predict_stream_zeroshot(model, record, CPU, full_stream=True)
+        short, _ = predict_stream_zeroshot(model, truncated, CPU, full_stream=True)
+        changed, _ = predict_stream_zeroshot(model, perturbed, CPU, full_stream=True)
+        np.testing.assert_allclose(short, expected[:cut], atol=1e-5, rtol=1e-5)
+        np.testing.assert_allclose(changed[:cut], expected[:cut], atol=1e-6, rtol=1e-5)
+
+
 class OnlineTTATests(unittest.TestCase):
     def test_three_scale_tta_perturbs_only_qdc_pairs(self):
         captured = []
