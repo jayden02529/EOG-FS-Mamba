@@ -31,6 +31,7 @@ from data.dataset import (
     load_all_subjects,
     resolve_dso_settings,
 )
+from models.baselines import BASELINE_MODELS, build_baseline_model
 from models.fs_mamba_v1 import FSMambaV1
 from models.fs_mamba_v2 import FSMambaV2, HP_FUSION_MODES
 from models.mamba_v0 import MambaV0
@@ -118,6 +119,14 @@ def build_model(
             drift_subtraction=not getattr(args, "no_drift_subtraction", False),
             vel_slice=vel_slice,
             **branch_options,
+        )
+    if args.model in BASELINE_MODELS:
+        return build_baseline_model(
+            args.model,
+            in_channels=in_channels,
+            d_model=args.d_model,
+            n_layers=args.n_layers,
+            dropout=args.dropout,
         )
     raise ValueError(f"Unknown model: {args.model}")
 
@@ -673,6 +682,7 @@ def code_identity() -> dict:
     files = (
         "train_loso.py", "data/dataset.py", "data/dso.py",
         "models/mamba_v0.py", "models/fs_mamba_v1.py", "models/fs_mamba_v2.py", "models/fs_mamba_v3.py",
+        "models/baselines.py",
     )
     return {"git_commit": commit, "sha256": {name: sha256_file(root / name) for name in files}}
 
@@ -701,7 +711,11 @@ def source_stats_code_matches(source_hashes: dict, current_hashes: dict, model: 
 def main() -> None:
     parser = argparse.ArgumentParser(description="EOG Continuous Gaze Estimation - LOSO & Causal Online TTA")
     parser.add_argument("--data_root", type=str, required=True, help="Path to Dataset_Stationary or Dataset_NonStationary")
-    parser.add_argument("--model", default="fs_mamba_v2", choices=["mamba_v0", "fs_mamba_v1", "fs_mamba_v2", "fs_mamba_v3"])
+    parser.add_argument(
+        "--model",
+        default="fs_mamba_v2",
+        choices=["mamba_v0", "fs_mamba_v1", "fs_mamba_v2", "fs_mamba_v3", *BASELINE_MODELS],
+    )
     parser.add_argument(
         "--v3_no_gated_fast", action="store_true", help="Use the original fast TCN with fs_mamba_v3",
     )
