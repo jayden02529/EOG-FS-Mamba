@@ -74,6 +74,7 @@ class SubjectRecord:
     use_velocity: bool = True
     vcm_mode: str = "none"
     head_pose_dc: Optional[np.ndarray] = None  # (N, 2) float32 causal slow [yaw, pitch] DC in degrees
+    head_pose_slice: Optional[Tuple[int, int]] = None  # (start, stop) feature columns for head pose
 
     @property
     def vel_slice(self) -> Optional[Tuple[int, int]]:
@@ -297,9 +298,11 @@ def load_subject_record(
         feat_list.append(soft_blink_compress(v_cm, limit=6.0) if blink_suppress else v_cm)
 
     head_pose_dc: Optional[np.ndarray] = None
+    head_pose_slice: Optional[Tuple[int, int]] = None
     if use_head_pose:
         hp_path = os.path.join(subject_dir, "Head_Pose.mat")
         if os.path.exists(hp_path):
+            hp_start = sum(arr.shape[-1] for arr in feat_list)
             hp = _extract_first_var(sio.loadmat(hp_path))[:, valid_mask].T.astype(np.float32)
             if downsample > 1:
                 hp = hp[::downsample]
@@ -318,6 +321,8 @@ def load_subject_record(
                 feat_list.append(hp_vel)
             else:
                 feat_list.extend([hp_norm, hp_vel])
+            hp_end = sum(arr.shape[-1] for arr in feat_list)
+            head_pose_slice = (hp_start, hp_end)
 
     features = np.concatenate(feat_list, axis=-1).astype(np.float32)
     steady_mask = compute_steady_mask(targets, fs=fs, rt_ms=rt_ms)
@@ -335,6 +340,7 @@ def load_subject_record(
         use_velocity=use_velocity,
         vcm_mode=vcm_mode,
         head_pose_dc=head_pose_dc,
+        head_pose_slice=head_pose_slice,
     )
 
 

@@ -31,7 +31,7 @@ from data.dataset import (
     resolve_dso_settings,
 )
 from models.fs_mamba_v1 import FSMambaV1
-from models.fs_mamba_v2 import FSMambaV2
+from models.fs_mamba_v2 import FSMambaV2, HP_FUSION_MODES
 from models.mamba_v0 import MambaV0
 
 
@@ -67,7 +67,11 @@ def from_canonical_angle(deg: np.ndarray, dist_m: float, ref_dist_m: float = REF
 
 
 def build_model(
-    args: argparse.Namespace, in_channels: int, *, vel_slice: Optional[Tuple[int, int]] = None
+    args: argparse.Namespace,
+    in_channels: int,
+    *,
+    vel_slice: Optional[Tuple[int, int]] = None,
+    head_pose_slice: Optional[Tuple[int, int]] = None,
 ) -> nn.Module:
     if args.model == "mamba_v0":
         return MambaV0(
@@ -102,6 +106,7 @@ def build_model(
             branch_options = {
                 "use_cnsso_head": getattr(args, "cnsso_head", False),
                 "cnsso_alpha_min": getattr(args, "cnsso_alpha_min", DEFAULT_CNSSO_ALPHA_MIN),
+                "head_pose_slice": head_pose_slice if getattr(args, "hp_fusion", "early") == "dual_stream" else None,
             }
         return model_type(
             in_channels=in_channels,
@@ -530,7 +535,9 @@ def train_one_fold(
     device: torch.device,
 ) -> nn.Module:
     in_channels = train_records[0].features.shape[-1]
-    model = build_model(args, in_channels, vel_slice=train_records[0].vel_slice).to(device)
+    model = build_model(
+        args, in_channels, vel_slice=train_records[0].vel_slice, head_pose_slice=train_records[0].head_pose_slice,
+    ).to(device)
     lambda_drift = getattr(args, "lambda_drift", 0.1)
     val_chunk_sec = getattr(args, "tta_chunk_sec", TTA_CHUNK_SEC)
     overlap_sec = getattr(args, "overlap_sec", OVERLAP_SEC)
@@ -734,6 +741,10 @@ def main() -> None:
         "--head_pose_mode", choices=HEAD_POSE_MODES,
         help="Causal Head_Pose preprocessing: raw, causal_hpf (0.01 Hz detrended pose + vel), vel_only, or causal_decoupled (AC pose/vel into model + exact -DC rigid-body compensation) (default raw, inherited on replay)",
     )
+    parser.add_argument(
+        "--hp_fusion", choices=HP_FUSION_MODES,
+        help="Head_Pose fusion architecture on fs_mamba_v2: early (shared concat) or dual_stream (independent causal kinematic encoder + zero-init Gated FiLM) (default early, inherited on replay)",
+    )
     parser.add_argument("--no_blink_suppress", action="store_true", help="Disable zero-delay soft blink compression (for ablation)")
     parser.add_argument("--lambda_drift", type=float, default=0.1, help="Weight of the supervised drift loss")
     parser.add_argument("--no_drift_subtraction", action="store_true", help="Disable v2/v3 angle subtraction while keeping the drift head")
@@ -877,6 +888,9 @@ def main() -> None:
     source_head_pose_mode = source_config.get("head_pose_mode", "raw")
     if args.head_pose_mode is None:
         args.head_pose_mode = source_head_pose_mode
+    source_hp_fusion = source_config.get("hp_fusion", "early")
+    if args.hp_fusion is None:
+        args.hp_fusion = source_hp_fusion
     source_cnsso_head = source_config.get("cnsso_head", False)
     if args.cnsso_head is None:
         args.cnsso_head = source_cnsso_head
@@ -908,6 +922,12 @@ def main() -> None:
         parser.error(f"--head_pose_mode must be one of {', '.join(HEAD_POSE_MODES)}.")
     if args.head_pose_mode != "raw" and not args.use_head_pose:
         parser.error("--head_pose_mode requires --use_head_pose.")
+    if args.hp_fusion not in HP_FUSION_MODES:
+        parser.error(f"--hp_fusion must be one of {', '.join(HP_FUSION_MODES)}.")
+    if args.hp_fusion != "early" and not args.use_head_pose:
+        parser.error("--hp_fusion dual_stream requires --use_head_pose.")
+    if args.hp_fusion != "early" and args.model != "fs_mamba_v2":
+        parser.error("--hp_fusion dual_stream requires --model fs_mamba_v2.")
     if not isinstance(args.cnsso_head, bool):
         parser.error("The source manifest's cnsso_head setting must be boolean.")
     if args.cnsso_head and args.model != "fs_mamba_v2":
@@ -936,6 +956,8 @@ def main() -> None:
         parser.error("--vcm_mode must match the checkpoint's input channels during replay.")
     if source_manifest is not None and args.head_pose_mode != source_head_pose_mode:
         parser.error("--head_pose_mode must match the checkpoint's input channels during replay.")
+    if source_manifest is not None and args.hp_fusion != source_hp_fusion:
+        parser.error("--hp_fusion must match the checkpoint's training architecture during replay.")
     if source_manifest is not None and args.cnsso_head != source_cnsso_head:
         parser.error("--cnsso_head must match the checkpoint's training architecture during replay.")
     if source_manifest is not None and args.cnsso_alpha_min != source_cnsso_alpha_min:
@@ -976,13 +998,16 @@ def main() -> None:
         parser.error("LOSO with held-out validation requires at least three subjects.")
     in_ch = records[subject_ids[0]].features.shape[-1]
     vel_slice = records[subject_ids[0]].vel_slice
-    if any(rec.features.shape[-1] != in_ch for rec in records.values()):
+    head_pose_slice = records[subject_ids[0]].head_pose_slice
+    if any(rec.features.shape[-1] != in_ch or rec.head_pose_slice != head_pose_slice for rec in records.values()):
         parser.error("Subject feature widths differ. Check that requested head-pose files are present.")
+    if args.hp_fusion == "dual_stream" and head_pose_slice is None:
+        parser.error("--hp_fusion dual_stream requires Head_Pose.mat in every subject directory.")
     dataset_sha256 = data_checksums(Path(args.data_root), subject_ids, args.use_head_pose)
     if source_manifest is not None and dataset_sha256 != source_manifest["dataset_sha256"]:
         parser.error("Replay data do not match the source run's subject files.")
 
-    probe = build_model(args, in_ch, vel_slice=vel_slice)
+    probe = build_model(args, in_ch, vel_slice=vel_slice, head_pose_slice=head_pose_slice)
     if is_v3:
         probe.to(device)  # Observer dispatch is based on the device holding its weights.
     n_params = sum(p.numel() for p in probe.parameters())
@@ -1010,6 +1035,7 @@ def main() -> None:
     gain_tag = "" if args.gain_aug == 0.0 else f"_gaug-{args.gain_aug:g}"
     vcm_tag = "" if args.vcm_mode == "none" else f"_vcm-{args.vcm_mode}"
     hp_tag = "" if (not args.use_head_pose or args.head_pose_mode == "raw") else f"_hp-{args.head_pose_mode}"
+    hpfusion_tag = "" if args.hp_fusion == "early" else f"_hpfus-{args.hp_fusion}"
     cnsso_tag = (
         ""
         if not args.cnsso_head
@@ -1017,7 +1043,7 @@ def main() -> None:
     )
     csv_path = save_dir / (
         f"loso_{args.model}_tta-{args.tta_mode}{geom_tag}{mask_tag}{frontend_tag}{late_tag}{rot_tag}"
-        f"{stream_tag}{cs3_tag}{loss_tag}{vw_tag}{fast_tag}{slow_tag}{gain_tag}{vcm_tag}{hp_tag}{cnsso_tag}.csv"
+        f"{stream_tag}{cs3_tag}{loss_tag}{vw_tag}{fast_tag}{slow_tag}{gain_tag}{vcm_tag}{hp_tag}{hpfusion_tag}{cnsso_tag}.csv"
     )
     manifest_path = save_dir / "manifest.json"
     config = {**vars(args), "ckpt_dir": str(ckpt_dir) if ckpt_dir else None}
@@ -1072,7 +1098,7 @@ def main() -> None:
             ckpt_path = ckpt_dir / checkpoint["file"]
             if sha256_file(ckpt_path) != checkpoint["sha256"]:
                 raise RuntimeError(f"Checkpoint checksum differs for {test_sid}: {ckpt_path}")
-            model = build_model(args, in_ch, vel_slice=vel_slice).to(device)
+            model = build_model(args, in_ch, vel_slice=vel_slice, head_pose_slice=head_pose_slice).to(device)
             model.load_state_dict(torch.load(ckpt_path, map_location=device, weights_only=True))
         else:
             set_seed(fold_seed)

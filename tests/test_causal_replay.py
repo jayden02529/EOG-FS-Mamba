@@ -1085,6 +1085,7 @@ class CLIReplayTests(unittest.TestCase):
             self.assertEqual(source_manifest["config"].pop("gain_aug"), 0.0)
             self.assertEqual(source_manifest["config"].pop("vcm_mode"), "none")
             self.assertEqual(source_manifest["config"].pop("head_pose_mode"), "raw")
+            self.assertEqual(source_manifest["config"].pop("hp_fusion"), "early")
             self.assertIs(source_manifest["config"].pop("cnsso_head"), False)
             self.assertEqual(source_manifest["config"].pop("cnsso_alpha_min"), 0.01)
             source_manifest_path.write_text(json.dumps(source_manifest))
@@ -1110,6 +1111,7 @@ class CLIReplayTests(unittest.TestCase):
                 self.assertEqual(manifest["config"]["gain_aug"], 0.0)
                 self.assertEqual(manifest["config"]["vcm_mode"], "none")
                 self.assertEqual(manifest["config"]["head_pose_mode"], "raw")
+                self.assertEqual(manifest["config"]["hp_fusion"], "early")
                 self.assertIs(manifest["config"]["cnsso_head"], False)
                 self.assertEqual(manifest["config"]["cnsso_alpha_min"], 0.01)
                 self.assertEqual(manifest["metrics_csv"], f"loso_fs_mamba_v2_tta-{mode}.csv")
@@ -1762,3 +1764,133 @@ class HeadPoseAlignmentTests(unittest.TestCase):
                 pred_hpf, _ = predict_stream_zeroshot(model, hpf_rec, CPU, **opts)
                 pred_dec, _ = predict_stream_zeroshot(model, dec_rec, CPU, **opts)
                 np.testing.assert_allclose(pred_dec, pred_hpf - dec_rec.head_pose_dc, rtol=1e-6, atol=1e-6)
+
+    def test_dual_stream_head_pose_fusion_is_prefix_causal_modal_isolated_and_zero_init_identity(self):
+        # 1. Verify SubjectRecord.head_pose_slice across modes
+        rng = np.random.default_rng(603)
+        t = np.arange(513) / 256.0
+        raw = rng.normal(0.0, 10.0, (4, len(t))).astype(np.float32)
+        pose = np.vstack([3.0 * np.sin(t), 2.0 * np.cos(t), np.sin(2.0 * t)])
+        targets = np.zeros((2, len(t)), dtype=np.float32)
+        control = np.ones(len(t))
+        control[-1] = 30
+        with TemporaryDirectory() as temporary:
+            folder = Path(temporary) / "S1"
+            write_subject(folder, raw, targets, control)
+            savemat(folder / "Head_Pose.mat", {"Head_Pose": pose})
+            no_hp = load_subject_record(folder, "S1", frontend="dso_asym_8ch", scale_mode="adaptive")
+            dec_hp = load_subject_record(
+                folder, "S1", frontend="dso_asym_8ch", scale_mode="adaptive",
+                use_head_pose=True, head_pose_mode="causal_decoupled",
+            )
+            vel_hp = load_subject_record(
+                folder, "S1", frontend="dso_asym_8ch", scale_mode="adaptive",
+                use_head_pose=True, head_pose_mode="vel_only",
+            )
+            self.assertIsNone(no_hp.head_pose_slice)
+            self.assertEqual(dec_hp.head_pose_slice, (8, 14))
+            self.assertEqual(vel_hp.head_pose_slice, (8, 11))
+
+        # 2. Verify backbone RNG/init preservation, param budget, and zero-init pure-EOG identity
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(604)
+            pure_eog = FSMambaV2(in_channels=8, d_model=32, vel_slice=(6, 8), force_pytorch=True).eval()
+            pure_next = torch.randn(4)
+            torch.manual_seed(604)
+            dual = FSMambaV2(
+                in_channels=14, d_model=32, vel_slice=(6, 8), head_pose_slice=(8, 14), force_pytorch=True,
+            ).eval()
+            dual_next = torch.randn(4)
+        torch.testing.assert_close(dual_next, pure_next, rtol=0, atol=0)
+        self.assertEqual(sum(p.numel() for p in pure_eog.parameters()), 26_636)
+        self.assertEqual(sum(p.numel() for p in dual.parameters()), 30_956)
+
+        x_full = torch.randn(1, 64, 14, generator=torch.Generator().manual_seed(605))
+        with torch.no_grad():
+            pred_eog, aux_eog = pure_eog(x_full[:, :, :8])
+            pred_dual_init, aux_dual_init = dual(x_full)
+            torch.testing.assert_close(pred_dual_init, pred_eog, rtol=0, atol=1e-6)
+            torch.testing.assert_close(aux_dual_init["drift_hat"], aux_eog["drift_hat"], rtol=0, atol=1e-6)
+            self.assertEqual(aux_dual_init["hp_gate"].shape, (1, 64, 32))
+
+        # 3. Activate hp_film and verify modal isolation, L=1 safety, gradient flow, and prefix causality
+        with torch.no_grad():
+            dual.hp_stream.hp_film.weight.fill_(0.15)
+            dual.hp_stream.hp_film.bias.fill_(0.05)
+        dual_train = dual.train()
+        for length in (1, 32):
+            out, _ = dual_train(x_full[:, :length])
+            loss = out.square().sum()
+            loss.backward()
+            self.assertIsNotNone(dual_train.hp_stream.hp_film.weight.grad)
+            self.assertGreater(dual_train.hp_stream.hp_film.weight.grad.abs().sum().item(), 0.0)
+            self.assertGreater(dual_train.hp_stream.conv1.conv.weight.grad.abs().sum().item(), 0.0)
+            dual_train.zero_grad()
+
+        dual.eval()
+        with torch.no_grad():
+            hp_perturbed = x_full.clone()
+            hp_perturbed[:, :, 8:] += 5.0
+            pred_base, aux_base = dual(x_full)
+            pred_hp, aux_hp = dual(hp_perturbed)
+            # EOG drift head is strictly isolated from Head_Pose
+            torch.testing.assert_close(aux_hp["drift_hat"], aux_base["drift_hat"], rtol=0, atol=0)
+            # Output responds to Head_Pose after activation
+            self.assertGreater((pred_hp - pred_base).abs().max().item(), 1e-3)
+
+            # Strict prefix causality under future corruption & truncation
+            cut = 37
+            future_corrupted = x_full.clone()
+            future_corrupted[:, cut:, :] += 50.0
+            torch.testing.assert_close(dual(future_corrupted)[0][:, :cut], pred_base[:, :cut], rtol=0, atol=0)
+            torch.testing.assert_close(dual(x_full[:, :cut])[0], pred_base[:, :cut], rtol=1e-5, atol=1e-6)
+
+    def test_dual_stream_cli_training_replay_and_validation(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data_root = root / "Dataset_NonStationary"
+            frames = 128
+            raw_index = np.arange(4 * frames + 1)
+            target = np.vstack([np.sin((raw_index // 64) * 0.8), np.cos((raw_index // 64) * 0.8)]) * 7
+            control = np.where(raw_index % 128 < 96, 1, 3)
+            control[-1] = 30
+            for subject in range(1, 4):
+                rng = np.random.default_rng(700 + subject)
+                eog = rng.normal(0, 8, (4, len(raw_index)))
+                eog[[0, 3]] += 45 * np.vstack([np.cos(raw_index / 44), np.sin(raw_index / 44)])
+                pose = np.vstack([2.0 * np.sin(raw_index / 80), -1.5 * np.cos(raw_index / 90), 0.5 * np.sin(raw_index / 50)])
+                sdir = data_root / f"S{subject}"
+                write_subject(sdir, eog, target, control)
+                savemat(sdir / "Head_Pose.mat", {"Head_Pose": pose})
+
+            base_args = [
+                "--data_root", str(data_root), "--model", "fs_mamba_v2", "--device", "cpu",
+                "--force_pytorch", "--downsample", "4", "--d_model", "16", "--d_state", "4",
+                "--n_layers", "1", "--epochs", "1", "--batch_size", "4", "--win_sec", "0.5",
+                "--stride_sec", "0.5", "--tta_chunk_sec", "0.5", "--warmup_chunks", "1",
+                "--frontend", "dso_asym_8ch", "--tta_mode", "stat", "--full_stream", "--rt_ms", "125",
+                "--use_head_pose", "--head_pose_mode", "causal_decoupled",
+            ]
+            train_dir, replay_dir = root / "dual_train", root / "dual_replay"
+            env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
+            for extra, expected_rc in (
+                (["--hp_fusion", "dual_stream", "--save_dir", str(train_dir)], 0),
+                (["--eval_only", "--ckpt_dir", str(train_dir), "--save_dir", str(replay_dir)], 0),
+                (["--eval_only", "--ckpt_dir", str(train_dir), "--hp_fusion", "early", "--save_dir", str(root / "bad")], 2),
+            ):
+                run = subprocess.run(
+                    [sys.executable, "train_loso.py", *base_args, *extra],
+                    cwd=REPO_ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90,
+                )
+                self.assertEqual(run.returncode, expected_rc, run.stdout)
+            source = json.loads((train_dir / "manifest.json").read_text())
+            replayed = json.loads((replay_dir / "manifest.json").read_text())
+            self.assertEqual(source["config"]["hp_fusion"], "dual_stream")
+            self.assertEqual(replayed["config"]["hp_fusion"], "dual_stream")
+            self.assertIn("_hpfus-dual_stream.csv", source["metrics_csv"])
+            for sid, fold in source["folds"].items():
+                with (
+                    np.load(train_dir / fold["predictions"]) as orig,
+                    np.load(replay_dir / replayed["folds"][sid]["predictions"]) as rep,
+                ):
+                    np.testing.assert_array_equal(rep["pred"].view(np.uint32), orig["pred"].view(np.uint32))

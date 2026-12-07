@@ -24,8 +24,41 @@ from typing import Dict, Optional, Tuple
 import torch
 import torch.nn as nn
 
-from models.fs_mamba_v1 import MultiScaleFastTCN
+from models.fs_mamba_v1 import CausalConv1dBlock, MultiScaleFastTCN
 from models.mamba_v0 import CausalMambaBlock
+
+HP_FUSION_MODES = ("early", "dual_stream")
+
+
+class CausalHeadPoseStream(nn.Module):
+    """Lightweight causal kinematic encoder + zero-init Gated FiLM fusion for Head_Pose.
+
+    Keeps the EOG Fast-Slow Mamba backbone strictly isolated from head-pose channels
+    and modulates the fused EOG representation via bounded affine (FiLM) conditioning:
+        h_fused = h_eog * (1 + g * tanh(delta_gamma)) + g * delta_beta
+    Zero-initializing `hp_film` guarantees an exact pure-EOG identity at epoch 0.
+    """
+
+    def __init__(self, hp_channels: int, d_model: int, dropout: float = 0.25):
+        super().__init__()
+        d_hp = max(8, d_model // 2)
+        self.conv1 = CausalConv1dBlock(hp_channels, d_hp, kernel_size=3, dilation=1, dropout=dropout)
+        self.conv2 = CausalConv1dBlock(d_hp, d_hp, kernel_size=5, dilation=2, dropout=dropout)
+        self.hp_film = nn.Linear(d_hp, 2 * d_model)
+        self.hp_gate = nn.Linear(d_model + d_hp, d_model)
+        nn.init.zeros_(self.hp_film.weight)
+        nn.init.zeros_(self.hp_film.bias)
+
+    def forward(
+        self, h_eog: torch.Tensor, x_hp: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """h_eog: (B, L, D), x_hp: (B, L, C_hp) -> (h_fused, hp_gate)."""
+        h1 = self.conv1(x_hp.transpose(1, 2))
+        h_hp = (h1 + self.conv2(h1)).transpose(1, 2)
+        delta_gamma, delta_beta = self.hp_film(h_hp).chunk(2, dim=-1)
+        hp_gate = torch.sigmoid(self.hp_gate(torch.cat([h_eog, h_hp], dim=-1)))
+        h_fused = h_eog * (1.0 + hp_gate * torch.tanh(delta_gamma)) + hp_gate * delta_beta
+        return h_fused, hp_gate
 
 
 class ComplementaryStateSpaceHead(nn.Module):
@@ -122,33 +155,44 @@ class FSMambaV2(nn.Module):
         vel_slice: Optional[Tuple[int, int]] = None,
         use_cnsso_head: bool = False,
         cnsso_alpha_min: float = 0.01,
+        head_pose_slice: Optional[Tuple[int, int]] = None,
     ):
         super().__init__()
         self.in_channels = in_channels
         self.drift_subtraction = drift_subtraction
         self.use_cnsso_head = bool(use_cnsso_head)
 
+        if head_pose_slice is not None:
+            if not (
+                len(head_pose_slice) == 2
+                and all(isinstance(index, int) for index in head_pose_slice)
+                and 0 < head_pose_slice[0] < head_pose_slice[1] == in_channels
+            ):
+                raise ValueError("head_pose_slice must select a trailing head-pose channel range within in_channels")
+        self.head_pose_slice = head_pose_slice
+        eog_channels = head_pose_slice[0] if head_pose_slice is not None else in_channels
+
         if vel_slice is None:
             # Direct callers with legacy layouts can continue to omit the slice.
-            if in_channels >= 6:
+            if eog_channels >= 6:
                 vel_slice = (4, 6)
-            elif in_channels >= 4:
+            elif eog_channels >= 4:
                 vel_slice = (2, 4)
         elif not (
             len(vel_slice) == 2
             and all(isinstance(index, int) for index in vel_slice)
-            and 0 <= vel_slice[0] < vel_slice[1] <= in_channels
+            and 0 <= vel_slice[0] < vel_slice[1] <= eog_channels
             and vel_slice[1] - vel_slice[0] == 2
         ):
             raise ValueError("vel_slice must select exactly two velocity channels within in_channels")
         self.vel_slice = vel_slice
 
-        # Fast branch: multi-scale causal TCN over full input channels
-        self.fast_branch = MultiScaleFastTCN(in_channels, d_model, dropout=dropout)
+        # Fast branch: multi-scale causal TCN over EOG (or full early-fused) input channels
+        self.fast_branch = MultiScaleFastTCN(eog_channels, d_model, dropout=dropout)
 
-        # Slow branch: causal Mamba SSM over full input channels (preserves velocity-driven dt gating)
+        # Slow branch: causal Mamba SSM over EOG (or full early-fused) input channels
         self.slow_in = nn.Sequential(
-            nn.Linear(in_channels, d_model),
+            nn.Linear(eog_channels, d_model),
             nn.LayerNorm(d_model),
             nn.SiLU(),
         )
@@ -186,6 +230,13 @@ class FSMambaV2(nn.Module):
         self.tta_scale = nn.Parameter(torch.ones(1, 1, 2))
         self.tta_bias = nn.Parameter(torch.zeros(1, 1, 2))
 
+        # Optional independent kinematic head-pose stream initialized under forked RNG
+        self.hp_stream: Optional[CausalHeadPoseStream] = None
+        if self.head_pose_slice is not None:
+            hp_channels = self.head_pose_slice[1] - self.head_pose_slice[0]
+            with torch.random.fork_rng(devices=[]):
+                self.hp_stream = CausalHeadPoseStream(hp_channels, d_model, dropout=dropout)
+
         # Optional CN-SSO head initialized under forked RNG so backbone/training RNG is unchanged
         self.cnsso_head: Optional[ComplementaryStateSpaceHead] = None
         if self.use_cnsso_head:
@@ -211,9 +262,17 @@ class FSMambaV2(nn.Module):
 
     def forward(self, x: torch.Tensor) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
         """x: (B, L, C) -> pred_gaze: (B, L, 2), aux: {'drift_hat', 'gate', 'raw_gaze', 'feat', ...}"""
-        h_fast = self.fast_branch(x)
+        if self.hp_stream is not None and self.head_pose_slice is not None:
+            hp0, hp1 = self.head_pose_slice
+            x_eog = x[:, :, :hp0]
+            x_hp = x[:, :, hp0:hp1]
+        else:
+            x_eog = x
+            x_hp = None
 
-        h_slow = self.slow_in(x)
+        h_fast = self.fast_branch(x_eog)
+
+        h_slow = self.slow_in(x_eog)
         for blk in self.slow_blocks:
             h_slow = blk(h_slow)
         h_slow = self.slow_norm(h_slow)
@@ -224,12 +283,16 @@ class FSMambaV2(nn.Module):
         # Velocity magnitude cue for saccade-aware fast/slow gating
         if self.vel_slice is not None:
             v0, v1 = self.vel_slice
-            vel_mag = torch.norm(x[:, :, v0:v1], dim=-1, keepdim=True)
+            vel_mag = torch.norm(x_eog[:, :, v0:v1], dim=-1, keepdim=True)
         else:
-            vel_mag = torch.zeros_like(x[:, :, :1])
+            vel_mag = torch.zeros_like(x_eog[:, :, :1])
 
         gate = torch.sigmoid(self.gate_proj(torch.cat([h_fast, h_slow, vel_mag], dim=-1)))
         h_fused = gate * h_fast + (1.0 - gate) * h_slow
+
+        hp_gate: Optional[torch.Tensor] = None
+        if self.hp_stream is not None and x_hp is not None:
+            h_fused, hp_gate = self.hp_stream(h_fused, x_hp)
 
         # Explicit residual drift subtraction in angle space
         feat = self.out_norm(h_fused)
@@ -244,6 +307,8 @@ class FSMambaV2(nn.Module):
             "raw_gaze": raw_gaze,
             "feat": feat,
         }
+        if hp_gate is not None:
+            aux["hp_gate"] = hp_gate
         if self.cnsso_head is not None:
             aux["abs_gaze"] = decoupled_gaze
             decoupled_gaze, cnsso_alpha, cnsso_delta = self.cnsso_head(decoupled_gaze, feat, vel_mag)
