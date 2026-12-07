@@ -1677,3 +1677,88 @@ class HeadPoseAlignmentTests(unittest.TestCase):
                         truncated.features.view(np.uint32),
                         full.features[:cut_frames].view(np.uint32),
                     )
+
+    @torch.no_grad()
+    def test_causal_decoupled_head_pose_is_prefix_causal_offset_invariant_and_compensates_dc(self):
+        from train_loso import _with_training_targets
+
+        rng = np.random.default_rng(602)
+        cut_frames = 128
+        cut_raw = 4 * cut_frames
+        t = np.arange(1025) / 256.0
+        raw = rng.normal(0.0, 10.0, (4, len(t))).astype(np.float32)
+        # Slow slump on yaw & pitch plus fast saccadic head motion
+        pose = np.vstack([
+            -6.0 * (t / t[-1]) + 3.0 * np.sin(2.0 * np.pi * 0.5 * t),
+            -4.0 * (t / t[-1]) + 2.0 * np.cos(2.0 * np.pi * 0.4 * t),
+            1.5 * np.sin(t),
+        ])
+        pose_shifted = pose + np.array([[18.0], [-9.0], [5.0]])
+        corrupted_pose = pose.copy()
+        corrupted_pose[:, cut_raw:] += 200.0
+        targets = np.vstack([6.0 * (t / t[-1]), 4.0 * (t / t[-1])])
+        control = np.ones(len(t))
+        control[-1] = 30
+        truncated_control = control[: cut_raw + 1].copy()
+        truncated_control[-1] = 30
+
+        with TemporaryDirectory() as temporary:
+            folder = Path(temporary) / "S1"
+            write_subject(folder, raw, targets, control)
+            savemat(folder / "Head_Pose.mat", {"Head_Pose": pose})
+            hpf_rec = load_subject_record(
+                folder, "S1", frontend="dso_asym_8ch", scale_mode="adaptive",
+                use_head_pose=True, head_pose_mode="causal_hpf",
+            )
+            dec_rec = load_subject_record(
+                folder, "S1", frontend="dso_asym_8ch", scale_mode="adaptive",
+                use_head_pose=True, head_pose_mode="causal_decoupled",
+            )
+            self.assertIsNone(hpf_rec.head_pose_dc)
+            self.assertIsNotNone(dec_rec.head_pose_dc)
+            self.assertEqual(dec_rec.head_pose_dc.shape, (256, 2))
+            np.testing.assert_array_equal(dec_rec.features.view(np.uint32), hpf_rec.features.view(np.uint32))
+
+            # Constant initial mounting offset does not affect either features or head_pose_dc
+            savemat(folder / "Head_Pose.mat", {"Head_Pose": pose_shifted})
+            shifted = load_subject_record(
+                folder, "S1", frontend="dso_asym_8ch", scale_mode="adaptive",
+                use_head_pose=True, head_pose_mode="causal_decoupled",
+            )
+            np.testing.assert_allclose(shifted.features, dec_rec.features, rtol=1e-5, atol=1e-5)
+            np.testing.assert_allclose(shifted.head_pose_dc, dec_rec.head_pose_dc, rtol=1e-5, atol=1e-5)
+
+            # Future pose corruption & truncation preserve bit-exact prefix of head_pose_dc
+            savemat(folder / "Head_Pose.mat", {"Head_Pose": corrupted_pose})
+            perturbed = load_subject_record(
+                folder, "S1", frontend="dso_asym_8ch", scale_mode="adaptive",
+                use_head_pose=True, head_pose_mode="causal_decoupled",
+            )
+            np.testing.assert_array_equal(
+                perturbed.head_pose_dc[:cut_frames].view(np.uint32),
+                dec_rec.head_pose_dc[:cut_frames].view(np.uint32),
+            )
+
+            write_subject(folder, raw[:, : cut_raw + 1], targets[:, : cut_raw + 1], truncated_control)
+            savemat(folder / "Head_Pose.mat", {"Head_Pose": pose[:, : cut_raw + 1]})
+            truncated = load_subject_record(
+                folder, "S1", frontend="dso_asym_8ch", scale_mode="adaptive",
+                use_head_pose=True, head_pose_mode="causal_decoupled",
+            )
+            np.testing.assert_array_equal(
+                truncated.head_pose_dc.view(np.uint32),
+                dec_rec.head_pose_dc[:cut_frames].view(np.uint32),
+            )
+
+        # Training targets add head_pose_dc; streaming inference subtracts head_pose_dc
+        comp_rec = _with_training_targets([dec_rec], geom_norm=False)[0]
+        np.testing.assert_allclose(comp_rec.targets, dec_rec.targets + dec_rec.head_pose_dc, rtol=0, atol=1e-6)
+        model = FSMambaV2(
+            in_channels=14, d_model=16, n_slow_layers=1, d_state=4, vel_slice=(6, 8), force_pytorch=True,
+        ).eval()
+        for full_stream in (False, True):
+            with self.subTest(full_stream=full_stream):
+                opts = {"chunk_sec": 1.0, "overlap_sec": 2.0, "full_stream": full_stream}
+                pred_hpf, _ = predict_stream_zeroshot(model, hpf_rec, CPU, **opts)
+                pred_dec, _ = predict_stream_zeroshot(model, dec_rec, CPU, **opts)
+                np.testing.assert_allclose(pred_dec, pred_hpf - dec_rec.head_pose_dc, rtol=1e-6, atol=1e-6)

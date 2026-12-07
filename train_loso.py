@@ -368,6 +368,8 @@ def predict_stream_zeroshot(
         pred_arr = np.concatenate(preds, axis=0)
     if geom_norm:
         pred_arr = from_canonical_angle(pred_arr, rec.dist_screen)
+    if rec.head_pose_dc is not None:
+        pred_arr = pred_arr - rec.head_pose_dc
     return pred_arr, (elapsed / n) * 1000.0
 
 
@@ -504,11 +506,21 @@ def predict_stream_online_tta(
     pred_arr = np.concatenate(preds, axis=0)
     if geom_norm:
         pred_arr = from_canonical_angle(pred_arr, rec.dist_screen)
+    if rec.head_pose_dc is not None:
+        pred_arr = pred_arr - rec.head_pose_dc
     return pred_arr, ms_per_frame
 
 
-def _with_canonical_targets(records: List[SubjectRecord]) -> List[SubjectRecord]:
-    return [replace(r, targets=to_canonical_angle(r.targets, r.dist_screen)) for r in records]
+def _with_training_targets(records: List[SubjectRecord], geom_norm: bool) -> List[SubjectRecord]:
+    out: List[SubjectRecord] = []
+    for r in records:
+        targets = r.targets
+        if r.head_pose_dc is not None:
+            targets = (targets + r.head_pose_dc).astype(np.float32)
+        if geom_norm:
+            targets = to_canonical_angle(targets, r.dist_screen)
+        out.append(replace(r, targets=targets))
+    return out
 
 
 def train_one_fold(
@@ -535,7 +547,7 @@ def train_one_fold(
         late_transition_masks = [
             compute_late_transition_mask(rec.targets, rec.fs, args.rt_ms) for rec in train_records
         ]
-    ds_records = _with_canonical_targets(train_records) if args.geom_norm else train_records
+    ds_records = _with_training_targets(train_records, args.geom_norm)
     train_ds = EOGWindowDataset(
         ds_records,
         win_sec=args.win_sec,
@@ -720,7 +732,7 @@ def main() -> None:
     parser.add_argument("--use_head_pose", action="store_true", help="Include Head_Pose features (for Dataset_NonStationary)")
     parser.add_argument(
         "--head_pose_mode", choices=HEAD_POSE_MODES,
-        help="Causal Head_Pose preprocessing: raw, causal_hpf (0.01 Hz detrended pose + vel), or vel_only (default raw, inherited on replay)",
+        help="Causal Head_Pose preprocessing: raw, causal_hpf (0.01 Hz detrended pose + vel), vel_only, or causal_decoupled (AC pose/vel into model + exact -DC rigid-body compensation) (default raw, inherited on replay)",
     )
     parser.add_argument("--no_blink_suppress", action="store_true", help="Disable zero-delay soft blink compression (for ablation)")
     parser.add_argument("--lambda_drift", type=float, default=0.1, help="Weight of the supervised drift loss")

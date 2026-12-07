@@ -15,7 +15,7 @@ from torch.utils.data import Dataset
 
 FRONTEND_MODES = ("hpf", "dso_6ch", "dso_8ch", "dso_asym_8ch")
 VCM_MODES = ("none", "zero", "causal")
-HEAD_POSE_MODES = ("raw", "causal_hpf", "vel_only")
+HEAD_POSE_MODES = ("raw", "causal_hpf", "vel_only", "causal_decoupled")
 DSO_FREQUENCIES_HZ = {"dso_6ch": (0.008, 0.025), "dso_8ch": (0.004, 0.012, 0.035)}
 DSO_ASYM_FREQUENCIES_HZ = {"h": (0.004, 0.012, 0.035), "v": (0.008, 0.025, 0.060)}
 DSO_DEFAULT_THETA = 3.5
@@ -73,6 +73,7 @@ class SubjectRecord:
     n_qdc_scales: int = 2
     use_velocity: bool = True
     vcm_mode: str = "none"
+    head_pose_dc: Optional[np.ndarray] = None  # (N, 2) float32 causal slow [yaw, pitch] DC in degrees
 
     @property
     def vel_slice(self) -> Optional[Tuple[int, int]]:
@@ -295,14 +296,19 @@ def load_subject_record(
             v_cm = scale_huber(v_cm, fs=fs, variable_step=scale_mode == "adaptive")
         feat_list.append(soft_blink_compress(v_cm, limit=6.0) if blink_suppress else v_cm)
 
+    head_pose_dc: Optional[np.ndarray] = None
     if use_head_pose:
         hp_path = os.path.join(subject_dir, "Head_Pose.mat")
         if os.path.exists(hp_path):
             hp = _extract_first_var(sio.loadmat(hp_path))[:, valid_mask].T.astype(np.float32)
             if downsample > 1:
                 hp = hp[::downsample]
-            if head_pose_mode == "causal_hpf":
-                hp_norm = causal_highpass_butter(hp, fs=fs, cutoff_hz=0.01, order=2) / 20.0
+            if head_pose_mode in ("causal_hpf", "causal_decoupled"):
+                hp_rel = hp - hp[0:1]
+                hp_ac = causal_highpass_butter(hp_rel, fs=fs, cutoff_hz=0.01, order=2)
+                hp_norm = hp_ac / 20.0
+                if head_pose_mode == "causal_decoupled":
+                    head_pose_dc = (hp_rel - hp_ac)[:, :2].astype(np.float32)
             else:
                 hp_norm = hp / 20.0
             hp_vel = np.zeros_like(hp_norm)
@@ -328,6 +334,7 @@ def load_subject_record(
         n_qdc_scales=len(qdc),
         use_velocity=use_velocity,
         vcm_mode=vcm_mode,
+        head_pose_dc=head_pose_dc,
     )
 
 
