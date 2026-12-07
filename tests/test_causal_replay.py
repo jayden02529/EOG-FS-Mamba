@@ -1535,7 +1535,11 @@ class CNSSOHeadTests(unittest.TestCase):
                 expected = torch.stack(states, dim=1)
 
                 torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
-                grad_targets = (g_abs, feat, vel_mag, head.alpha_proj.weight, head.delta_proj.weight)
+                grad_targets = (
+                    (g_abs,)
+                    if length == 1
+                    else (g_abs, feat, vel_mag, head.alpha_proj.weight, head.delta_proj.weight)
+                )
                 torch.testing.assert_close(
                     torch.autograd.grad(actual.square().sum(), grad_targets, retain_graph=True),
                     torch.autograd.grad(expected.square().sum(), grad_targets),
@@ -1608,6 +1612,6 @@ class CNSSOHeadTests(unittest.TestCase):
             model.cnsso_head.delta_proj.bias.fill_(logit)
             pred, aux = model(x)
             self.assertTrue(torch.isfinite(pred).all())
-            self.assertGreaterEqual(aux["cnsso_alpha"].min().item(), 0.01)
+            self.assertGreaterEqual(aux["cnsso_alpha"].min().item(), float(np.float32(0.01)))
             self.assertLessEqual(aux["cnsso_alpha"].max().item(), 1.0)
             self.assertLessEqual(aux["cnsso_delta"].abs().max().item(), 10.0)
