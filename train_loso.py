@@ -42,6 +42,7 @@ TTA_CHUNK_SEC = 8.0
 OVERLAP_SEC = 4.0
 DEFAULT_CS3_WEIGHT = 1.0
 DEFAULT_V_AXIS_WEIGHT = 1.0
+DEFAULT_CNSSO_ALPHA_MIN = 0.01
 MIN_TTA_FRAMES = 16
 MIN_CALM_FRAMES = 8
 CALM_SPEED = 1.2
@@ -95,6 +96,11 @@ def build_model(
             branch_options = {
                 "use_gated_fast": not getattr(args, "v3_no_gated_fast", False),
                 "use_observer_slow": not getattr(args, "v3_no_observer_slow", False),
+            }
+        else:
+            branch_options = {
+                "use_cnsso_head": getattr(args, "cnsso_head", False),
+                "cnsso_alpha_min": getattr(args, "cnsso_alpha_min", DEFAULT_CNSSO_ALPHA_MIN),
             }
         return model_type(
             in_channels=in_channels,
@@ -682,6 +688,14 @@ def main() -> None:
     parser.add_argument(
         "--v3_no_observer_slow", action="store_true", help="Use the original slow Mamba blocks with fs_mamba_v3",
     )
+    parser.add_argument(
+        "--cnsso_head", action=argparse.BooleanOptionalAction, default=None,
+        help="Enable the causal 2D Complementary Neural State-Space Observer (CN-SSO) head on fs_mamba_v2 (default False, inherited on replay)",
+    )
+    parser.add_argument(
+        "--cnsso_alpha_min", type=float, default=None,
+        help=f"Lower bound on CN-SSO anchor gain alpha_t in (0, 1] (default {DEFAULT_CNSSO_ALPHA_MIN}, inherited on replay)",
+    )
     parser.add_argument("--frontend", choices=FRONTEND_MODES, default="hpf", help="Causal EOG frontend")
     parser.add_argument(
         "--vcm_mode", choices=VCM_MODES,
@@ -843,6 +857,12 @@ def main() -> None:
     source_vcm_mode = source_config.get("vcm_mode", "none")
     if args.vcm_mode is None:
         args.vcm_mode = source_vcm_mode
+    source_cnsso_head = source_config.get("cnsso_head", False)
+    if args.cnsso_head is None:
+        args.cnsso_head = source_cnsso_head
+    source_cnsso_alpha_min = source_config.get("cnsso_alpha_min", DEFAULT_CNSSO_ALPHA_MIN)
+    if args.cnsso_alpha_min is None:
+        args.cnsso_alpha_min = source_cnsso_alpha_min
     source_gaze_loss = source_config.get("gaze_loss", "smooth_l1")
     if args.gaze_loss is None:
         args.gaze_loss = source_gaze_loss
@@ -864,6 +884,15 @@ def main() -> None:
         parser.error("--gain_aug must satisfy 0.0 <= gain_aug < 1.0.")
     if args.vcm_mode not in VCM_MODES:
         parser.error(f"--vcm_mode must be one of {', '.join(VCM_MODES)}.")
+    if not isinstance(args.cnsso_head, bool):
+        parser.error("The source manifest's cnsso_head setting must be boolean.")
+    if args.cnsso_head and args.model != "fs_mamba_v2":
+        parser.error("--cnsso_head requires --model fs_mamba_v2.")
+    if (
+        not isinstance(args.cnsso_alpha_min, (int, float)) or isinstance(args.cnsso_alpha_min, bool)
+        or not np.isfinite(args.cnsso_alpha_min) or not (0.0 < args.cnsso_alpha_min <= 1.0)
+    ):
+        parser.error("--cnsso_alpha_min must satisfy 0.0 < cnsso_alpha_min <= 1.0.")
     if args.gaze_loss not in GAZE_LOSS_MODES:
         parser.error(f"--gaze_loss must be one of {', '.join(GAZE_LOSS_MODES)}.")
     if (
@@ -881,6 +910,10 @@ def main() -> None:
         parser.error("--gain_aug must match the checkpoint's training augmentation during replay.")
     if source_manifest is not None and args.vcm_mode != source_vcm_mode:
         parser.error("--vcm_mode must match the checkpoint's input channels during replay.")
+    if source_manifest is not None and args.cnsso_head != source_cnsso_head:
+        parser.error("--cnsso_head must match the checkpoint's training architecture during replay.")
+    if source_manifest is not None and args.cnsso_alpha_min != source_cnsso_alpha_min:
+        parser.error("--cnsso_alpha_min must match the checkpoint's training architecture during replay.")
     if source_manifest is not None and args.gaze_loss != source_gaze_loss:
         parser.error("--gaze_loss must match the checkpoint's training loss during replay.")
     if source_manifest is not None and args.v_axis_weight != source_v_axis_weight:
@@ -949,9 +982,14 @@ def main() -> None:
     slow_tag = "_no-observer-slow" if args.v3_no_observer_slow else ""
     gain_tag = "" if args.gain_aug == 0.0 else f"_gaug-{args.gain_aug:g}"
     vcm_tag = "" if args.vcm_mode == "none" else f"_vcm-{args.vcm_mode}"
+    cnsso_tag = (
+        ""
+        if not args.cnsso_head
+        else ("_cnsso" if args.cnsso_alpha_min == DEFAULT_CNSSO_ALPHA_MIN else f"_cnsso-a{args.cnsso_alpha_min:g}")
+    )
     csv_path = save_dir / (
         f"loso_{args.model}_tta-{args.tta_mode}{geom_tag}{mask_tag}{frontend_tag}{late_tag}{rot_tag}"
-        f"{stream_tag}{cs3_tag}{loss_tag}{vw_tag}{fast_tag}{slow_tag}{gain_tag}{vcm_tag}.csv"
+        f"{stream_tag}{cs3_tag}{loss_tag}{vw_tag}{fast_tag}{slow_tag}{gain_tag}{vcm_tag}{cnsso_tag}.csv"
     )
     manifest_path = save_dir / "manifest.json"
     config = {**vars(args), "ckpt_dir": str(ckpt_dir) if ckpt_dir else None}

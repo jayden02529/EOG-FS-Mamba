@@ -20,7 +20,7 @@ from data.dataset import (
     compute_late_transition_mask, compute_steady_mask, load_subject_record, soft_blink_compress,
 )
 from models.fs_mamba_v1 import FSMambaV1, MultiScaleFastTCN
-from models.fs_mamba_v2 import FSMambaV2
+from models.fs_mamba_v2 import ComplementaryStateSpaceHead, FSMambaV2
 from models.fs_mamba_v3 import FSMambaV3, GatedDepthwiseFastTCN, ObserverMambaBlock
 from models.mamba_v0 import CausalMambaBlock, MambaV0
 from train_loso import (
@@ -1084,6 +1084,8 @@ class CLIReplayTests(unittest.TestCase):
             self.assertEqual(source_manifest["config"].pop("v_axis_weight"), 1.0)
             self.assertEqual(source_manifest["config"].pop("gain_aug"), 0.0)
             self.assertEqual(source_manifest["config"].pop("vcm_mode"), "none")
+            self.assertIs(source_manifest["config"].pop("cnsso_head"), False)
+            self.assertEqual(source_manifest["config"].pop("cnsso_alpha_min"), 0.01)
             source_manifest_path.write_text(json.dumps(source_manifest))
 
             for mode, directory, extra_args in (
@@ -1106,6 +1108,8 @@ class CLIReplayTests(unittest.TestCase):
                 self.assertEqual(manifest["config"]["v_axis_weight"], 1.0)
                 self.assertEqual(manifest["config"]["gain_aug"], 0.0)
                 self.assertEqual(manifest["config"]["vcm_mode"], "none")
+                self.assertIs(manifest["config"]["cnsso_head"], False)
+                self.assertEqual(manifest["config"]["cnsso_alpha_min"], 0.01)
                 self.assertEqual(manifest["metrics_csv"], f"loso_fs_mamba_v2_tta-{mode}.csv")
                 self.assertEqual(manifest["source_scale_mode"], "adaptive")
                 self.assertEqual(manifest["eval_scale_mode"], "fixed" if mode == "none" else "adaptive")
@@ -1447,6 +1451,53 @@ class CLIReplayTests(unittest.TestCase):
                     )
                     self.assertIn(f"{option} must match the checkpoint", error)
 
+    def test_cnsso_head_cli_training_replay_and_validation(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            base_args = self.tiny_loso_args(root)
+            train_dir, replay_dir = root / "cnsso_train", root / "cnsso_replay"
+            recipe = ("--frontend", "dso_asym_8ch", "--tta_mode", "stat", "--full_stream", "--rt_ms", "125")
+            self.run_cli(
+                base_args, *recipe, "--cnsso_head", "--cnsso_alpha_min", "0.02", "--save_dir", str(train_dir),
+            )
+            replay = ("--eval_only", "--ckpt_dir", str(train_dir))
+            self.run_cli(base_args, *recipe, *replay, "--save_dir", str(replay_dir))
+            source = json.loads((train_dir / "manifest.json").read_text())
+            replayed = json.loads((replay_dir / "manifest.json").read_text())
+            for directory, manifest in ((train_dir, source), (replay_dir, replayed)):
+                self.assertTrue(manifest["complete"])
+                self.assertIs(manifest["config"]["cnsso_head"], True)
+                self.assertEqual(manifest["config"]["cnsso_alpha_min"], 0.02)
+                self.assertEqual(
+                    manifest["metrics_csv"],
+                    "loso_fs_mamba_v2_tta-stat_dso_asym_8ch_fullstream_cnsso-a0.02.csv",
+                )
+                self.assertTrue((directory / manifest["metrics_csv"]).is_file())
+            for sid, fold in source["folds"].items():
+                with (
+                    np.load(train_dir / fold["predictions"]) as original,
+                    np.load(replay_dir / replayed["folds"][sid]["predictions"]) as restored,
+                ):
+                    np.testing.assert_array_equal(restored["pred"].view(np.uint32), original["pred"].view(np.uint32))
+                    self.assertTrue(np.isfinite(restored["pred"]).all())
+
+            for bad_args, expected_msg in (
+                (["--no-cnsso_head"], "--cnsso_head must match"),
+                (["--cnsso_alpha_min", "0.01"], "--cnsso_alpha_min must match"),
+            ):
+                with self.subTest(bad_args=bad_args):
+                    error = self.run_cli(
+                        base_args, *recipe, *replay, *bad_args, "--save_dir", str(root / "mismatch"),
+                        expected_status=2,
+                    )
+                    self.assertIn(expected_msg, error)
+
+            error = self.run_cli(
+                base_args, "--model", "mamba_v0", "--cnsso_head", "--save_dir", str(root / "wrong_model"),
+                expected_status=2,
+            )
+            self.assertIn("--cnsso_head requires --model fs_mamba_v2", error)
+
     def run_cli(self, base_args, *extra_args, expected_status=0):
         env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
         run = subprocess.run(
@@ -1460,3 +1511,103 @@ class CLIReplayTests(unittest.TestCase):
         )
         self.assertEqual(run.returncode, expected_status, run.stdout)
         return run.stdout
+
+
+class CNSSOHeadTests(unittest.TestCase):
+    def test_parallel_scan_matches_serial_recurrence_and_gradients(self):
+        rng = torch.Generator().manual_seed(501)
+        head = ComplementaryStateSpaceHead(d_model=8, alpha_min=0.02, delta_max=10.0).double()
+        with torch.no_grad():
+            head.alpha_proj.weight.copy_(torch.randn(2, 9, generator=rng, dtype=torch.float64) * 0.3)
+            head.delta_proj.weight.copy_(torch.randn(2, 9, generator=rng, dtype=torch.float64) * 0.5)
+            head.delta_proj.bias.copy_(torch.tensor([0.1, -0.2], dtype=torch.float64))
+
+        for length in (1, 37):
+            with self.subTest(length=length):
+                g_abs = torch.randn(2, length, 2, generator=rng, dtype=torch.float64, requires_grad=True)
+                feat = torch.randn(2, length, 8, generator=rng, dtype=torch.float64, requires_grad=True)
+                vel_mag = torch.rand(2, length, 1, generator=rng, dtype=torch.float64, requires_grad=True)
+
+                actual, alpha, delta_g = head(g_abs, feat, vel_mag)
+                states = [g_abs[:, 0]]
+                for t in range(1, length):
+                    states.append((1.0 - alpha[:, t]) * (states[-1] + delta_g[:, t]) + alpha[:, t] * g_abs[:, t])
+                expected = torch.stack(states, dim=1)
+
+                torch.testing.assert_close(actual, expected, rtol=1e-12, atol=1e-12)
+                grad_targets = (g_abs, feat, vel_mag, head.alpha_proj.weight, head.delta_proj.weight)
+                torch.testing.assert_close(
+                    torch.autograd.grad(actual.square().sum(), grad_targets, retain_graph=True),
+                    torch.autograd.grad(expected.square().sum(), grad_targets),
+                    rtol=1e-11,
+                    atol=1e-11,
+                )
+
+    @torch.no_grad()
+    def test_cnsso_preserves_backbone_init_and_rng_with_exact_param_budget(self):
+        options = {"in_channels": 8, "d_model": 32, "n_slow_layers": 2, "vel_slice": (6, 8), "force_pytorch": True}
+        with torch.random.fork_rng(devices=[]):
+            torch.manual_seed(502)
+            base = FSMambaV2(**options, use_cnsso_head=False)
+            base_next = torch.randn(8)
+
+            torch.manual_seed(502)
+            cnsso = FSMambaV2(**options, use_cnsso_head=True, cnsso_alpha_min=0.01)
+            cnsso_next = torch.randn(8)
+
+        torch.testing.assert_close(cnsso_next, base_next, rtol=0, atol=0)
+        base_params = sum(p.numel() for p in base.parameters())
+        cnsso_params = sum(p.numel() for p in cnsso.parameters())
+        self.assertEqual(base_params, 26_636)
+        self.assertEqual(cnsso_params - base_params, 136)
+        for key, tensor in base.state_dict().items():
+            torch.testing.assert_close(cnsso.state_dict()[key], tensor, rtol=0, atol=0)
+
+    @torch.no_grad()
+    def test_cnsso_bibo_bounds_and_prefix_causality_chunked_and_full_stream(self):
+        rng = np.random.default_rng(503)
+        features = rng.normal(size=(384, 8)).astype(np.float32)
+        record = replace(synthetic_record(features), n_qdc_scales=3)
+        cut = 259
+        truncated = replace(
+            record, features=features[:cut], targets=record.targets[:cut],
+            control_signal=record.control_signal[:cut], steady_mask=record.steady_mask[:cut],
+        )
+        corrupted = features.copy()
+        corrupted[cut:] += 1e4
+        perturbed = replace(record, features=corrupted)
+        relabeled = replace(
+            record, targets=rng.normal(size=record.targets.shape).astype(np.float32),
+            control_signal=np.full_like(record.control_signal, 3),
+            steady_mask=np.zeros_like(record.steady_mask),
+        )
+
+        model = FSMambaV2(
+            in_channels=8, d_model=16, n_slow_layers=1, d_state=4, vel_slice=(6, 8),
+            force_pytorch=True, use_cnsso_head=True, cnsso_alpha_min=0.01,
+        ).eval()
+        # Activate non-trivial alpha and delta paths
+        model.cnsso_head.alpha_proj.weight.fill_(0.2)
+        model.cnsso_head.delta_proj.weight.fill_(0.15)
+        for full_stream in (False, True):
+            with self.subTest(full_stream=full_stream):
+                options = {"tta_mode": "stat", "chunk_sec": 1.0, "overlap_sec": 2.0, "full_stream": full_stream}
+                expected, _ = predict_stream_online_tta(model, record, CPU, **options)
+                short, _ = predict_stream_online_tta(model, truncated, CPU, **options)
+                changed, _ = predict_stream_online_tta(model, perturbed, CPU, **options)
+                labels, _ = predict_stream_online_tta(model, relabeled, CPU, **options)
+                self.assertTrue(np.isfinite(expected).all())
+                np.testing.assert_allclose(short, expected[:cut], rtol=1e-5, atol=1e-5)
+                np.testing.assert_array_equal(changed[:cut].view(np.uint32), expected[:cut].view(np.uint32))
+                np.testing.assert_array_equal(labels.view(np.uint32), expected.view(np.uint32))
+
+        # Extreme logits stay strictly within BIBO bounds
+        x = torch.from_numpy(features).unsqueeze(0)
+        for logit in (-1_000.0, 1_000.0):
+            model.cnsso_head.alpha_proj.bias.fill_(logit)
+            model.cnsso_head.delta_proj.bias.fill_(logit)
+            pred, aux = model(x)
+            self.assertTrue(torch.isfinite(pred).all())
+            self.assertGreaterEqual(aux["cnsso_alpha"].min().item(), 0.01)
+            self.assertLessEqual(aux["cnsso_alpha"].max().item(), 1.0)
+            self.assertLessEqual(aux["cnsso_delta"].abs().max().item(), 10.0)
