@@ -15,6 +15,7 @@ from torch.utils.data import Dataset
 
 FRONTEND_MODES = ("hpf", "dso_6ch", "dso_8ch", "dso_asym_8ch")
 VCM_MODES = ("none", "zero", "causal")
+HEAD_POSE_MODES = ("raw", "causal_hpf", "vel_only")
 DSO_FREQUENCIES_HZ = {"dso_6ch": (0.008, 0.025), "dso_8ch": (0.004, 0.012, 0.035)}
 DSO_ASYM_FREQUENCIES_HZ = {"h": (0.004, 0.012, 0.035), "v": (0.008, 0.025, 0.060)}
 DSO_DEFAULT_THETA = 3.5
@@ -195,6 +196,7 @@ def load_subject_record(
     dso_f_fast: Optional[float] = None,
     dso_theta: Optional[float] = None,
     vcm_mode: str = "none",
+    head_pose_mode: str = "raw",
 ) -> SubjectRecord:
     """Load and causally preprocess a University of Malta EOG subject.
 
@@ -204,6 +206,8 @@ def load_subject_record(
     """
     if vcm_mode not in VCM_MODES:
         raise ValueError(f"Unknown vcm_mode {vcm_mode!r}; expected {', '.join(VCM_MODES)}.")
+    if head_pose_mode not in HEAD_POSE_MODES:
+        raise ValueError(f"Unknown head_pose_mode {head_pose_mode!r}; expected {', '.join(HEAD_POSE_MODES)}.")
     dso_settings = resolve_dso_settings(frontend, dso_f_slow, dso_f_fast, dso_theta)
     if scale_mode is None:
         scale_mode = "adaptive" if online_scale_norm else "fixed"
@@ -297,10 +301,17 @@ def load_subject_record(
             hp = _extract_first_var(sio.loadmat(hp_path))[:, valid_mask].T.astype(np.float32)
             if downsample > 1:
                 hp = hp[::downsample]
-            hp_norm = hp / 20.0
+            if head_pose_mode == "causal_hpf":
+                hp_norm = causal_highpass_butter(hp, fs=fs, cutoff_hz=0.01, order=2) / 20.0
+            else:
+                hp_norm = hp / 20.0
             hp_vel = np.zeros_like(hp_norm)
             hp_vel[1:] = (hp_norm[1:] - hp_norm[:-1]) * (fs / 10.0)
-            feat_list.extend([hp_norm, np.clip(hp_vel, -10.0, 10.0)])
+            hp_vel = np.clip(hp_vel, -10.0, 10.0)
+            if head_pose_mode == "vel_only":
+                feat_list.append(hp_vel)
+            else:
+                feat_list.extend([hp_norm, hp_vel])
 
     features = np.concatenate(feat_list, axis=-1).astype(np.float32)
     steady_mask = compute_steady_mask(targets, fs=fs, rt_ms=rt_ms)
@@ -338,6 +349,7 @@ def load_all_subjects(
     dso_f_fast: Optional[float] = None,
     dso_theta: Optional[float] = None,
     vcm_mode: str = "none",
+    head_pose_mode: str = "raw",
 ) -> Dict[str, SubjectRecord]:
     """Load all subject folders (S1, S2, ...) sorted numerically."""
     subj_dirs = sorted(
@@ -367,6 +379,7 @@ def load_all_subjects(
             dso_f_fast=dso_f_fast,
             dso_theta=dso_theta,
             vcm_mode=vcm_mode,
+            head_pose_mode=head_pose_mode,
         )
     return records
 

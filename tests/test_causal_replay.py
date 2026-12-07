@@ -1084,6 +1084,7 @@ class CLIReplayTests(unittest.TestCase):
             self.assertEqual(source_manifest["config"].pop("v_axis_weight"), 1.0)
             self.assertEqual(source_manifest["config"].pop("gain_aug"), 0.0)
             self.assertEqual(source_manifest["config"].pop("vcm_mode"), "none")
+            self.assertEqual(source_manifest["config"].pop("head_pose_mode"), "raw")
             self.assertIs(source_manifest["config"].pop("cnsso_head"), False)
             self.assertEqual(source_manifest["config"].pop("cnsso_alpha_min"), 0.01)
             source_manifest_path.write_text(json.dumps(source_manifest))
@@ -1108,6 +1109,7 @@ class CLIReplayTests(unittest.TestCase):
                 self.assertEqual(manifest["config"]["v_axis_weight"], 1.0)
                 self.assertEqual(manifest["config"]["gain_aug"], 0.0)
                 self.assertEqual(manifest["config"]["vcm_mode"], "none")
+                self.assertEqual(manifest["config"]["head_pose_mode"], "raw")
                 self.assertIs(manifest["config"]["cnsso_head"], False)
                 self.assertEqual(manifest["config"]["cnsso_alpha_min"], 0.01)
                 self.assertEqual(manifest["metrics_csv"], f"loso_fs_mamba_v2_tta-{mode}.csv")
@@ -1615,3 +1617,63 @@ class CNSSOHeadTests(unittest.TestCase):
             self.assertGreaterEqual(aux["cnsso_alpha"].min().item(), float(np.float32(0.01)))
             self.assertLessEqual(aux["cnsso_alpha"].max().item(), 1.0)
             self.assertLessEqual(aux["cnsso_delta"].abs().max().item(), 10.0)
+
+
+class HeadPoseAlignmentTests(unittest.TestCase):
+    def test_causal_hpf_and_vel_only_remove_static_offset_and_preserve_prefix_causality(self):
+        rng = np.random.default_rng(601)
+        cut_frames = 128
+        cut_raw = 4 * cut_frames
+        t = np.arange(1025) / 256.0
+        raw = rng.normal(0.0, 10.0, (4, len(t))).astype(np.float32)
+        pose = np.vstack([15.0 + 8.0 * np.sin(2.0 * np.pi * 0.4 * t), -10.0 + 5.0 * np.cos(2.0 * np.pi * 0.3 * t), 4.0 * np.sin(t)])
+        pose_shifted = pose + np.array([[25.0], [-12.0], [7.0]])
+        targets = np.vstack([t, -t])
+        control = np.ones(len(t))
+        control[-1] = 30
+        corrupted_pose = pose.copy()
+        corrupted_pose[:, cut_raw:] += 500.0
+        truncated_control = control[: cut_raw + 1].copy()
+        truncated_control[-1] = 30
+
+        with TemporaryDirectory() as temporary:
+            folder = Path(temporary) / "S1"
+            for mode, expected_cols in (("causal_hpf", 14), ("vel_only", 11)):
+                with self.subTest(mode=mode):
+                    write_subject(folder, raw, targets, control)
+                    savemat(folder / "Head_Pose.mat", {"Head_Pose": pose})
+                    full = load_subject_record(
+                        folder, "S1", frontend="dso_asym_8ch", scale_mode="adaptive",
+                        use_head_pose=True, head_pose_mode=mode,
+                    )
+                    self.assertEqual(full.features.shape, (256, expected_cols))
+
+                    # Constant initial wearing offset is completely removed
+                    savemat(folder / "Head_Pose.mat", {"Head_Pose": pose_shifted})
+                    shifted = load_subject_record(
+                        folder, "S1", frontend="dso_asym_8ch", scale_mode="adaptive",
+                        use_head_pose=True, head_pose_mode=mode,
+                    )
+                    np.testing.assert_allclose(shifted.features, full.features, rtol=1e-5, atol=1e-5)
+
+                    # Future head-pose corruption and truncation do not affect prefix
+                    savemat(folder / "Head_Pose.mat", {"Head_Pose": corrupted_pose})
+                    perturbed = load_subject_record(
+                        folder, "S1", frontend="dso_asym_8ch", scale_mode="adaptive",
+                        use_head_pose=True, head_pose_mode=mode,
+                    )
+                    np.testing.assert_array_equal(
+                        perturbed.features[:cut_frames].view(np.uint32),
+                        full.features[:cut_frames].view(np.uint32),
+                    )
+
+                    write_subject(folder, raw[:, : cut_raw + 1], targets[:, : cut_raw + 1], truncated_control)
+                    savemat(folder / "Head_Pose.mat", {"Head_Pose": pose[:, : cut_raw + 1]})
+                    truncated = load_subject_record(
+                        folder, "S1", frontend="dso_asym_8ch", scale_mode="adaptive",
+                        use_head_pose=True, head_pose_mode=mode,
+                    )
+                    np.testing.assert_array_equal(
+                        truncated.features.view(np.uint32),
+                        full.features[:cut_frames].view(np.uint32),
+                    )

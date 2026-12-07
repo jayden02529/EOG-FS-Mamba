@@ -21,6 +21,7 @@ from torch.utils.data import DataLoader
 
 from data.dataset import (
     FRONTEND_MODES,
+    HEAD_POSE_MODES,
     QDC_DRIFT_GAINS,
     VCM_MODES,
     EOGWindowDataset,
@@ -717,6 +718,10 @@ def main() -> None:
     parser.add_argument("--ema_decay", type=float, default=0.985, help="EMA weight smoothing decay (0 to disable)")
     parser.add_argument("--num_val", type=int, default=1, help="Number of held-out training subjects for validation")
     parser.add_argument("--use_head_pose", action="store_true", help="Include Head_Pose features (for Dataset_NonStationary)")
+    parser.add_argument(
+        "--head_pose_mode", choices=HEAD_POSE_MODES,
+        help="Causal Head_Pose preprocessing: raw, causal_hpf (0.01 Hz detrended pose + vel), or vel_only (default raw, inherited on replay)",
+    )
     parser.add_argument("--no_blink_suppress", action="store_true", help="Disable zero-delay soft blink compression (for ablation)")
     parser.add_argument("--lambda_drift", type=float, default=0.1, help="Weight of the supervised drift loss")
     parser.add_argument("--no_drift_subtraction", action="store_true", help="Disable v2/v3 angle subtraction while keeping the drift head")
@@ -857,6 +862,9 @@ def main() -> None:
     source_vcm_mode = source_config.get("vcm_mode", "none")
     if args.vcm_mode is None:
         args.vcm_mode = source_vcm_mode
+    source_head_pose_mode = source_config.get("head_pose_mode", "raw")
+    if args.head_pose_mode is None:
+        args.head_pose_mode = source_head_pose_mode
     source_cnsso_head = source_config.get("cnsso_head", False)
     if args.cnsso_head is None:
         args.cnsso_head = source_cnsso_head
@@ -884,6 +892,10 @@ def main() -> None:
         parser.error("--gain_aug must satisfy 0.0 <= gain_aug < 1.0.")
     if args.vcm_mode not in VCM_MODES:
         parser.error(f"--vcm_mode must be one of {', '.join(VCM_MODES)}.")
+    if args.head_pose_mode not in HEAD_POSE_MODES:
+        parser.error(f"--head_pose_mode must be one of {', '.join(HEAD_POSE_MODES)}.")
+    if args.head_pose_mode != "raw" and not args.use_head_pose:
+        parser.error("--head_pose_mode requires --use_head_pose.")
     if not isinstance(args.cnsso_head, bool):
         parser.error("The source manifest's cnsso_head setting must be boolean.")
     if args.cnsso_head and args.model != "fs_mamba_v2":
@@ -910,6 +922,8 @@ def main() -> None:
         parser.error("--gain_aug must match the checkpoint's training augmentation during replay.")
     if source_manifest is not None and args.vcm_mode != source_vcm_mode:
         parser.error("--vcm_mode must match the checkpoint's input channels during replay.")
+    if source_manifest is not None and args.head_pose_mode != source_head_pose_mode:
+        parser.error("--head_pose_mode must match the checkpoint's input channels during replay.")
     if source_manifest is not None and args.cnsso_head != source_cnsso_head:
         parser.error("--cnsso_head must match the checkpoint's training architecture during replay.")
     if source_manifest is not None and args.cnsso_alpha_min != source_cnsso_alpha_min:
@@ -941,6 +955,7 @@ def main() -> None:
         dso_f_fast=args.dso_f_fast,
         dso_theta=args.dso_theta,
         vcm_mode=args.vcm_mode,
+        head_pose_mode=args.head_pose_mode,
     )
     records = load_all_subjects(**data_options, scale_mode=source_scale_mode)
     test_records = records if eval_scale_mode == source_scale_mode else load_all_subjects(**data_options, scale_mode=eval_scale_mode)
@@ -982,6 +997,7 @@ def main() -> None:
     slow_tag = "_no-observer-slow" if args.v3_no_observer_slow else ""
     gain_tag = "" if args.gain_aug == 0.0 else f"_gaug-{args.gain_aug:g}"
     vcm_tag = "" if args.vcm_mode == "none" else f"_vcm-{args.vcm_mode}"
+    hp_tag = "" if (not args.use_head_pose or args.head_pose_mode == "raw") else f"_hp-{args.head_pose_mode}"
     cnsso_tag = (
         ""
         if not args.cnsso_head
@@ -989,7 +1005,7 @@ def main() -> None:
     )
     csv_path = save_dir / (
         f"loso_{args.model}_tta-{args.tta_mode}{geom_tag}{mask_tag}{frontend_tag}{late_tag}{rot_tag}"
-        f"{stream_tag}{cs3_tag}{loss_tag}{vw_tag}{fast_tag}{slow_tag}{gain_tag}{vcm_tag}{cnsso_tag}.csv"
+        f"{stream_tag}{cs3_tag}{loss_tag}{vw_tag}{fast_tag}{slow_tag}{gain_tag}{vcm_tag}{hp_tag}{cnsso_tag}.csv"
     )
     manifest_path = save_dir / "manifest.json"
     config = {**vars(args), "ckpt_dir": str(ckpt_dir) if ckpt_dir else None}
