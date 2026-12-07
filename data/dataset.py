@@ -14,6 +14,7 @@ from torch.utils.data import Dataset
 
 
 FRONTEND_MODES = ("hpf", "dso_6ch", "dso_8ch", "dso_asym_8ch")
+SCALE_MODES = ("fixed", "fixed_ema", "adaptive", "shared_fast_frozen")
 VCM_MODES = ("none", "zero", "causal")
 HEAD_POSE_MODES = ("raw", "causal_hpf", "vel_only", "causal_decoupled")
 DSO_FREQUENCIES_HZ = {"dso_6ch": (0.008, 0.025), "dso_8ch": (0.004, 0.012, 0.035)}
@@ -213,8 +214,8 @@ def load_subject_record(
     dso_settings = resolve_dso_settings(frontend, dso_f_slow, dso_f_fast, dso_theta)
     if scale_mode is None:
         scale_mode = "adaptive" if online_scale_norm else "fixed"
-    elif scale_mode not in ("fixed", "fixed_ema", "adaptive"):
-        raise ValueError(f"Unknown scale_mode {scale_mode!r}; expected fixed, fixed_ema, or adaptive.")
+    elif scale_mode not in SCALE_MODES:
+        raise ValueError(f"Unknown scale_mode {scale_mode!r}; expected {', '.join(SCALE_MODES)}.")
 
     eog = _extract_first_var(sio.loadmat(os.path.join(subject_dir, "EOG.mat")))            # (4, N)
     ga = _extract_first_var(sio.loadmat(os.path.join(subject_dir, "Target_GA_stream.mat")))  # (2, N)
@@ -268,6 +269,15 @@ def load_subject_record(
 
     if scale_mode == "fixed":
         feat_list = [stream / 150.0 for stream in qdc]
+    elif scale_mode == "shared_fast_frozen":
+        from data.dso import causal_blink_cooldown_mask, causal_online_scale_std_frozen
+
+        blink_theta = dso_settings[1] if dso_settings is not None else DSO_DEFAULT_THETA
+        freeze_mask = causal_blink_cooldown_mask(bipolar, fs=fs, theta=blink_theta)
+        shared_std = causal_online_scale_std_frozen(
+            qdc[-1], fs=fs, freeze_mask=freeze_mask, variable_step=True,
+        )
+        feat_list = [(stream / shared_std).astype(np.float32) for stream in qdc]
     else:
         variable_step = scale_mode == "adaptive"
         feat_list = [scale_huber(stream, fs=fs, variable_step=variable_step) for stream in qdc]
@@ -294,7 +304,7 @@ def load_subject_record(
         if scale_mode == "fixed":
             v_cm = v_cm / 150.0
         else:
-            v_cm = scale_huber(v_cm, fs=fs, variable_step=scale_mode == "adaptive")
+            v_cm = scale_huber(v_cm, fs=fs, variable_step=scale_mode in ("adaptive", "shared_fast_frozen"))
         feat_list.append(soft_blink_compress(v_cm, limit=6.0) if blink_suppress else v_cm)
 
     head_pose_dc: Optional[np.ndarray] = None

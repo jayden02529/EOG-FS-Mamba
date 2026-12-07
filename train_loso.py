@@ -23,6 +23,7 @@ from data.dataset import (
     FRONTEND_MODES,
     HEAD_POSE_MODES,
     QDC_DRIFT_GAINS,
+    SCALE_MODES,
     VCM_MODES,
     EOGWindowDataset,
     SubjectRecord,
@@ -36,7 +37,6 @@ from models.mamba_v0 import MambaV0
 
 
 REF_DIST_M = 0.60
-SCALE_MODES = ("fixed", "fixed_ema", "adaptive")
 GAZE_LOSS_MODES = ("smooth_l1", "rmse_mix", "euc_mix")
 V3_ABLATION_KEYS = ("v3_no_gated_fast", "v3_no_observer_slow")
 TTA_CHUNK_SEC = 8.0
@@ -1034,6 +1034,7 @@ def main() -> None:
     slow_tag = "_no-observer-slow" if args.v3_no_observer_slow else ""
     gain_tag = "" if args.gain_aug == 0.0 else f"_gaug-{args.gain_aug:g}"
     vcm_tag = "" if args.vcm_mode == "none" else f"_vcm-{args.vcm_mode}"
+    scale_tag = "_sc-sff" if source_scale_mode == "shared_fast_frozen" else ""
     hp_tag = "" if (not args.use_head_pose or args.head_pose_mode == "raw") else f"_hp-{args.head_pose_mode}"
     hpfusion_tag = "" if args.hp_fusion == "early" else f"_hpfus-{args.hp_fusion}"
     cnsso_tag = (
@@ -1042,7 +1043,7 @@ def main() -> None:
         else ("_cnsso" if args.cnsso_alpha_min == DEFAULT_CNSSO_ALPHA_MIN else f"_cnsso-a{args.cnsso_alpha_min:g}")
     )
     csv_path = save_dir / (
-        f"loso_{args.model}_tta-{args.tta_mode}{geom_tag}{mask_tag}{frontend_tag}{late_tag}{rot_tag}"
+        f"loso_{args.model}_tta-{args.tta_mode}{geom_tag}{mask_tag}{frontend_tag}{scale_tag}{late_tag}{rot_tag}"
         f"{stream_tag}{cs3_tag}{loss_tag}{vw_tag}{fast_tag}{slow_tag}{gain_tag}{vcm_tag}{hp_tag}{hpfusion_tag}{cnsso_tag}.csv"
     )
     manifest_path = save_dir / "manifest.json"

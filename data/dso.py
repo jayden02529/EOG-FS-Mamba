@@ -117,3 +117,91 @@ def velocity_gated_dso(
 
             out[i, j] = np.float32(y)
     return out
+
+
+@njit(cache=True)
+def causal_blink_cooldown_mask(
+    x, fs, theta=3.5, tau_slope_s=5.0, tau_noise_s=10.0, slope_clip_uv_s=200.0,
+):
+    """Strictly causal blink/artifact cooldown mask matching velocity_gated_dso."""
+    n, c = x.shape
+    dt = 1.0 / fs
+    alpha_slope_min = 1.0 / max(tau_slope_s * fs, 1.0)
+    t0_slope = 0.5 * fs
+    alpha_noise_min = 1.0 / max(tau_noise_s * fs, 1.0)
+    t0_noise = 1.0 * fs
+    cooldown_len = int(round(0.25 * fs))
+
+    frozen = np.zeros((n, c), dtype=np.bool_)
+    slope = np.zeros(c, dtype=np.float64)
+    r_var = np.full(c, 2.5 * 2.5, dtype=np.float64)
+    cooldown = np.zeros(c, dtype=np.int32)
+    fix_count = np.zeros(c, dtype=np.float64)
+
+    for i in range(1, n):
+        a_n = max(1.0 / (i + t0_noise), alpha_noise_min)
+        for j in range(c):
+            xi = float(x[i, j])
+            dx = xi - float(x[i - 1, j])
+            r = dx - slope[j] * dt
+            r_abs = abs(r)
+
+            r_std = np.sqrt(max(r_var[j], 0.25))
+            r_eff = min(r_abs, 2.0 * r_std)
+            r_var[j] = (1.0 - a_n) * r_var[j] + a_n * r_eff * r_eff
+
+            thresh = theta * r_std
+            ratio = r_abs / max(thresh, 1e-6)
+            w_fix = 1.0 / (1.0 + ratio * ratio * ratio * ratio)
+
+            if r_abs > max(3.5 * thresh, 12.0):
+                cooldown[j] = cooldown_len
+            elif cooldown[j] > 0:
+                cooldown[j] -= 1
+
+            if cooldown[j] > 0:
+                frozen[i, j] = True
+                slope_gate = 0.0
+            else:
+                slope_gate = w_fix
+
+            fix_count[j] += slope_gate
+            a_s = max(1.0 / (fix_count[j] + t0_slope), alpha_slope_min) * slope_gate
+            raw_s = dx / dt
+            if raw_s > slope_clip_uv_s:
+                raw_s = slope_clip_uv_s
+            elif raw_s < -slope_clip_uv_s:
+                raw_s = -slope_clip_uv_s
+            slope[j] = (1.0 - a_s) * slope[j] + a_s * raw_s
+
+    return frozen
+
+
+@njit(cache=True)
+def causal_online_scale_std_frozen(
+    x, fs, freeze_mask, tau_std_s=60.0, init_std=150.0, init_weight_s=2.0, huber_k=2.5, variable_step=True,
+):
+    """Causal Huber running std that freezes variance updates during blink cooldown."""
+    n, c = x.shape
+    alpha_min = 1.0 / max(tau_std_s * fs, 1.0)
+    t0 = max(1.0, init_weight_s * fs)
+    stds = np.empty((n, c), dtype=np.float32)
+    var = np.full(c, init_std * init_std, dtype=np.float64)
+    eff_count = np.zeros(c, dtype=np.float64)
+    for i in range(n):
+        for j in range(c):
+            if not freeze_mask[i, j]:
+                alpha = max(1.0 / (eff_count[j] + t0), alpha_min) if variable_step else alpha_min
+                eff_count[j] += 1.0
+                val = float(x[i, j])
+                std = np.sqrt(max(var[j], 1e-6))
+                lim = huber_k * std
+                eff = val
+                if eff > lim:
+                    eff = lim
+                elif eff < -lim:
+                    eff = -lim
+                var[j] = (1.0 - alpha) * var[j] + alpha * eff * eff
+            stds[i, j] = np.float32(np.sqrt(max(var[j], 1e-6)))
+    return stds
+

@@ -1894,3 +1894,118 @@ class HeadPoseAlignmentTests(unittest.TestCase):
                     np.load(replay_dir / replayed["folds"][sid]["predictions"]) as rep,
                 ):
                     np.testing.assert_array_equal(rep["pred"].view(np.uint32), orig["pred"].view(np.uint32))
+
+    def test_shared_fast_frozen_scale_is_bit_exact_prefix_causal_freezes_blinks_and_shares_fast_std(self):
+        from data.dso import causal_blink_cooldown_mask, causal_online_scale_std_frozen
+
+        rng = np.random.default_rng(801)
+        cut_frames = 256
+        cut_raw = 4 * cut_frames
+        t = np.arange(2049) / 256.0
+        raw = rng.normal(0.0, 5.0, (4, len(t))).astype(np.float32)
+        # Slow drift on VEOG + periodic gaze steps + strong blink spikes after frame 100
+        raw[0] += 80.0 * t + 120.0 * np.sin(2.0 * np.pi * 0.25 * t)
+        for blink_t in (2.0, 3.5, 5.0, 6.5):
+            raw[0] += 1800.0 * np.exp(-0.5 * ((t - blink_t) / 0.03) ** 2)
+        raw[3] += 100.0 * np.sin(2.0 * np.pi * 0.2 * t)
+        targets = np.vstack([np.sin(t), np.cos(t)]) * 10.0
+        control = np.ones(len(t))
+        control[-1] = 30
+        corrupted = raw.copy()
+        corrupted[:, cut_raw:] += 5e5
+        truncated_control = control[: cut_raw + 1].copy()
+        truncated_control[-1] = 30
+
+        with TemporaryDirectory() as temporary:
+            folder = Path(temporary) / "S1"
+            write_subject(folder, raw, targets, control)
+            opts = dict(frontend="dso_asym_8ch", scale_mode="shared_fast_frozen", blink_suppress=False)
+            full = load_subject_record(folder, "S1", **opts)
+            self.assertEqual(full.features.shape, (512, 8))
+            self.assertTrue(np.isfinite(full.features).all())
+
+            # Bit-exact prefix causality under future corruption and truncation
+            write_subject(folder, corrupted, targets, control)
+            perturbed = load_subject_record(folder, "S1", **opts)
+            np.testing.assert_array_equal(
+                perturbed.features[:cut_frames].view(np.uint32),
+                full.features[:cut_frames].view(np.uint32),
+            )
+            write_subject(folder, raw[:, : cut_raw + 1], targets[:, : cut_raw + 1], truncated_control)
+            truncated = load_subject_record(folder, "S1", **opts)
+            np.testing.assert_array_equal(
+                truncated.features.view(np.uint32),
+                full.features[:cut_frames].view(np.uint32),
+            )
+
+            # Label independence
+            write_subject(folder, raw, rng.normal(0.0, 20.0, targets.shape), np.where(control == 30, 30, 3))
+            relabeled = load_subject_record(folder, "S1", **opts)
+            np.testing.assert_array_equal(relabeled.features.view(np.uint32), full.features.view(np.uint32))
+
+            # Verify freeze_mask triggers on blinks and holds std strictly constant on frozen frames
+            bipolar = np.stack([raw[3, :-1] - raw[2, :-1], raw[0, :-1] - raw[1, :-1]], axis=-1).astype(np.float32)
+            bipolar = causal_lowpass(bipolar, fs=256.0, cutoff_hz=15.0, order=2)[::4]
+            freeze_mask = causal_blink_cooldown_mask(bipolar, fs=64.0, theta=3.5)
+            self.assertTrue(freeze_mask[:, 1].any())
+            stds = causal_online_scale_std_frozen(bipolar, fs=64.0, freeze_mask=freeze_mask, variable_step=True)
+            frozen_v = np.flatnonzero(freeze_mask[1:, 1]) + 1
+            np.testing.assert_array_equal(stds[frozen_v, 1], stds[frozen_v - 1, 1])
+
+            # Verify slow and fast QDC streams share the exact same fast-channel scale factor
+            write_subject(folder, raw, targets, control)
+            fixed = load_subject_record(
+                folder, "S1", frontend="dso_asym_8ch", scale_mode="fixed", blink_suppress=False,
+            )
+            # fixed[:, c] = qdc[:, c] / 150.0, full[:, c] = qdc[:, c] / shared_std
+            # => (fixed[:, 0] / full[:, 0]) == (fixed[:, 4] / full[:, 4]) on non-zero H frames
+            valid_h = (np.abs(full.features[:, 0]) > 1e-2) & (np.abs(full.features[:, 4]) > 1e-2)
+            ratio_slow = fixed.features[valid_h, 0] / full.features[valid_h, 0]
+            ratio_fast = fixed.features[valid_h, 4] / full.features[valid_h, 4]
+            np.testing.assert_allclose(ratio_slow, ratio_fast, rtol=1e-5, atol=1e-5)
+
+    def test_shared_fast_frozen_cli_training_and_replay(self):
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            data_root = root / "Dataset_Stationary"
+            frames = 128
+            raw_index = np.arange(4 * frames + 1)
+            target = np.vstack([np.sin((raw_index // 64) * 0.8), np.cos((raw_index // 64) * 0.8)]) * 7
+            control = np.where(raw_index % 128 < 96, 1, 3)
+            control[-1] = 30
+            for subject in range(1, 4):
+                rng = np.random.default_rng(810 + subject)
+                eog = rng.normal(0, 8, (4, len(raw_index)))
+                eog[[0, 3]] += 45 * np.vstack([np.cos(raw_index / 44), np.sin(raw_index / 44)])
+                write_subject(data_root / f"S{subject}", eog, target, control)
+
+            base_args = [
+                "--data_root", str(data_root), "--model", "fs_mamba_v2", "--device", "cpu",
+                "--force_pytorch", "--downsample", "4", "--d_model", "16", "--d_state", "4",
+                "--n_layers", "1", "--epochs", "1", "--batch_size", "4", "--win_sec", "0.5",
+                "--stride_sec", "0.5", "--tta_chunk_sec", "0.5", "--warmup_chunks", "1",
+                "--frontend", "dso_asym_8ch", "--tta_mode", "stat", "--full_stream", "--rt_ms", "125",
+            ]
+            train_dir, replay_dir = root / "sff_train", root / "sff_replay"
+            env = dict(os.environ, OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1")
+            for extra in (
+                ["--scale_mode", "shared_fast_frozen", "--save_dir", str(train_dir)],
+                ["--eval_only", "--ckpt_dir", str(train_dir), "--save_dir", str(replay_dir)],
+            ):
+                run = subprocess.run(
+                    [sys.executable, "train_loso.py", *base_args, *extra],
+                    cwd=REPO_ROOT, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=90,
+                )
+                self.assertEqual(run.returncode, 0, run.stdout)
+            source = json.loads((train_dir / "manifest.json").read_text())
+            replayed = json.loads((replay_dir / "manifest.json").read_text())
+            self.assertEqual(source["source_scale_mode"], "shared_fast_frozen")
+            self.assertEqual(replayed["eval_scale_mode"], "shared_fast_frozen")
+            self.assertIn("_sc-sff", source["metrics_csv"])
+            for sid, fold in source["folds"].items():
+                with (
+                    np.load(train_dir / fold["predictions"]) as orig,
+                    np.load(replay_dir / replayed["folds"][sid]["predictions"]) as rep,
+                ):
+                    np.testing.assert_array_equal(rep["pred"].view(np.uint32), orig["pred"].view(np.uint32))
+
