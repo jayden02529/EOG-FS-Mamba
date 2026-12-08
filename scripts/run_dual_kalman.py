@@ -1,31 +1,37 @@
-"""Strictly causal Dual Kalman Filter (DKF) baseline for continuous EOG gaze estimation.
+"""Strictly causal Joint State-Space Kalman Filter (DKF/JKF) baseline for EOG gaze estimation.
 
-Implements a faithful, zero-lookahead Dual Kalman Filter inspired by Barbara,
+Implements a zero-lookahead coupled state-space Kalman filter inspired by Barbara,
 Camilleri & Camilleri (BSPC 2023/2024, University of Malta) for concurrent
-gaze-angle estimation and EOG baseline-drift compensation:
+ocular gaze-angle estimation and EOG baseline-drift compensation:
 
-  - Filter 1 (Ocular State KF): Tracks [gaze_angle, gaze_velocity] with mode-switched
-    process noise (fixation vs. saccade) and blink-inflated observation variance.
-  - Filter 2 (Baseline Drift KF): Concurrently tracks slow electrode baseline drift
-    [drift, drift_rate] conditioned on the ocular state estimate, freezing/gating
-    drift updates during saccades and blink transients.
+  State vector:  x_t = [g_t, b_t]^T   (gaze angle in deg, baseline drift in uV)
+  Transition:    g_t = a_g * g_{t-1} + w_g,   b_t = b_{t-1} + w_b
+  Observation:   y_t = k * g_t + b_t + v_t
+
+Key stability & physiological mechanisms (all strictly causal):
+  1. Full 2x2 joint covariance P_t with stabilizing gaze-centering factor a_g < 1,
+     guaranteeing observability of (g_t, b_t) and preventing drift-gaze runaway
+     across 800 s continuous streams.
+  2. Blink cooldown gating (~300 ms): detects sharp blink edges AND extreme-amplitude
+     peaks (where instantaneous dy ≈ 0) and holds both gaze and drift states across
+     the entire blink duration so blink peaks never corrupt VEOG baseline drift.
+  3. Saccade/fixation mode switching: high gaze process noise + frozen drift during
+     saccades; low gaze noise + slow drift tracking during fixations.
 
 Supports two strictly separated evaluation protocols using the exact same LOSO
 splits, causal 15 Hz low-pass + 64 Hz downsampling, and `compute_metrics` scorer
 as `train_loso.py`:
-  1. `loso_zero_shot` (default): Population EOG-to-angle sensitivity matrix and
-     KF noise parameters are fitted strictly on each fold's training/validation
-     subjects and applied zero-shot to the held-out test subject.
-  2. `loso_calibrated`: Same fold-tuned KF noise parameters, plus a per-subject
-     sensitivity calibration fitted strictly on the initial `--cal_sec` seconds
-     of the test stream (evaluated on `[eval_start_sec, end]` for fair comparison).
+  1. `cal_sec = 0.0`: Strictly zero-shot LOSO (population gains & KF noise params
+     fitted only on each fold's training/validation subjects).
+  2. `cal_sec > 0.0`: Per-subject sensitivity calibration fitted strictly on the
+     initial `cal_sec` seconds of the test stream (evaluated on `[eval_start_sec, end]`).
 """
 
 from __future__ import annotations
 
 import argparse
 import itertools
-import json
+import math
 import os
 import time
 from dataclasses import dataclass
@@ -48,20 +54,21 @@ from train_loso import code_identity, compute_metrics, data_checksums, write_man
 
 @dataclass
 class DKFParams:
-    q_fix: float = 0.05       # Gaze process noise during fixation (deg^2 / s)
-    q_sac: float = 400.0      # Gaze process noise during saccade (deg^2 / s)
-    q_drift: float = 2.0      # Baseline drift random-walk noise (uV^2 / s)
-    r_obs: float = 400.0      # Observation noise variance during fixation (uV^2)
-    r_blink: float = 1e8      # Inflated observation variance during blinks
-    sac_thresh: float = 3.5   # Adaptive robust velocity threshold for saccade detection
-    blink_thresh: float = 8.0 # Adaptive robust amplitude/velocity threshold for blink gating
-    drift_leak: float = 0.002 # Tiny stabilizing leak on gaze state (1/s)
+    q_fix: float = 0.2          # Gaze process noise during fixation (deg^2 / s)
+    q_sac: float = 1000.0       # Gaze process noise during saccade (deg^2 / s)
+    q_drift: float = 50.0       # Baseline drift random-walk noise (uV^2 / s)
+    r_obs: float = 500.0        # Observation noise variance during fixation (uV^2)
+    sac_thresh: float = 3.0     # Robust causal velocity threshold for saccade mode
+    blink_thresh: float = 7.0   # Robust causal velocity threshold for blink gating
+    blink_cooldown_s: float = 0.30  # Hold window covering blink peak + recovery (s)
+    sac_hold_s: float = 0.10        # Short saccade ramp hold (s)
+    drift_leak: float = 0.03        # Stabilizing gaze-centering rate (1/s -> ~33s tau)
 
 
 @dataclass
 class RawEOGSubject:
     subject_id: str
-    bipolar: np.ndarray              # (N, 2) causally low-passed 64 Hz [HEOG, VEOG] in uV (or adaptive scale)
+    bipolar: np.ndarray              # (N, 2) causally low-passed 64 Hz [HEOG, VEOG]
     targets: np.ndarray              # (N, 2) [H_deg, V_deg]
     control_signal: np.ndarray       # (N,) int64
     steady_mask: np.ndarray          # (N,) bool
@@ -111,13 +118,11 @@ def load_raw_eog_subjects(
             cs = cs[::downsample]
 
         if adaptive_scale:
-            # Optional causal online scale normalization on high-passed reference scale
             hp_ref = causal_highpass_butter(bipolar, fs=fs, cutoff_hz=0.03, order=2)
             norm_hp = causal_online_scale_norm_huber(hp_ref, fs=fs, variable_step=True)
-            # Recover causal running scale without future leakage
-            scale = np.where(np.abs(norm_hp) > 1e-4, np.abs(hp_ref / np.where(np.abs(norm_hp) > 1e-4, norm_hp, 1.0)), 150.0)
-            scale = np.clip(scale, 10.0, 2000.0).astype(np.float32)
-            # Smoothly track running scale causally
+            denom = np.where(np.abs(norm_hp) > 1e-4, norm_hp, 1.0)
+            scale = np.where(np.abs(norm_hp) > 1e-4, np.abs(hp_ref / denom), 150.0)
+            scale = np.clip(scale, 20.0, 2000.0).astype(np.float64)
             smooth_scale = np.empty_like(scale)
             s_cur = np.full(2, 150.0, dtype=np.float64)
             alpha = 1.0 / (2.0 * fs)
@@ -153,11 +158,7 @@ def fit_eog_sensitivity_gains(
     *,
     use_head_pose: bool = False,
 ) -> np.ndarray:
-    """Estimate EOG-to-angle sensitivity gains [k_h, k_v] (uV/deg) via causal HPF regression.
-
-    Uses causal 0.03 Hz high-passed EOG vs. high-passed eye-in-head angle on steady
-    non-blink frames so slow electrode drift does not bias the sensitivity slope.
-    """
+    """Estimate EOG-to-angle sensitivity gains [k_h, k_v] (uV/deg) via causal HPF regression."""
     num = np.zeros(2, dtype=np.float64)
     den = np.zeros(2, dtype=np.float64)
     for rec in records:
@@ -167,13 +168,11 @@ def fit_eog_sensitivity_gains(
         mask = np.isin(rec.control_signal, [1, 2]) & rec.steady_mask
         if int(mask.sum()) < 16:
             mask = np.isin(rec.control_signal, [1, 2])
-        # Clip extreme outliers before slope estimation
         y_m = np.clip(y_hp[mask], -1500.0, 1500.0)
         g_m = g_hp[mask]
         num += np.sum(y_m * g_m, axis=0)
         den += np.sum(g_m * g_m, axis=0)
     gains = num / np.maximum(den, 1e-6)
-    # Guard against degenerate near-zero gain
     gains = np.where(np.abs(gains) < 1.0, np.sign(np.where(gains == 0, 1.0, gains)) * 10.0, gains)
     return gains.astype(np.float64)
 
@@ -184,41 +183,45 @@ def run_dual_kalman_1d(
     fs: float,
     params: DKFParams,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Strictly causal 1D Dual Kalman Filter concurrently estimating gaze angle and baseline drift.
+    """Strictly causal 1D Joint State-Space Kalman Filter for [gaze_angle, baseline_drift].
 
-    State filter:  g_t = (1 - leak*dt) * g_{t-1} + w_g,   w_g ~ N(0, Q_g(mode))
-    Drift filter:  b_t = b_{t-1} + w_b,                   w_b ~ N(0, Q_b * dt)
-    Observation:   y_t = gain * g_t + b_t + v_t,          v_t ~ N(0, R_obs(mode))
-
-    Mode detection (fixation / saccade / blink) uses strictly causal backward
-    differences and a causal Huber-clipped running velocity scale.
+    Uses exact 2x2 joint covariance updates with blink cooldown gating (covering flat
+    blink peaks where dy ≈ 0) and saccade/fixation mode switching.
     """
     n = len(eog)
     dt = 1.0 / fs
     g_hat = np.empty(n, dtype=np.float32)
     b_hat = np.empty(n, dtype=np.float32)
 
-    # Initialize drift at first sample so initial gaze starts at 0 deg
-    g = 0.0
-    p_g = 25.0
-    b = float(eog[0])
-    p_b = 100.0
-
-    # Causal running velocity scale for mode detection (saccade vs blink vs fixation)
-    vel_var = 400.0
-    alpha_vel = 1.0 / (15.0 * fs)
-    prev_y = float(eog[0])
-
     k = float(gain)
     k2 = k * k
-    a_g = max(0.0, 1.0 - params.drift_leak * dt)
+    a_g = math.exp(-params.drift_leak * dt)
+    a_g2 = a_g * a_g
+
     q_fix_dt = params.q_fix * dt
     q_sac_dt = params.q_sac * dt
     q_drift_dt = params.q_drift * dt
     r_obs = params.r_obs
-    r_blink = params.r_blink
+
+    blink_cd_max = max(1, int(round(params.blink_cooldown_s * fs)))
+    sac_hold_max = max(1, int(round(params.sac_hold_s * fs)))
     sac_th = params.sac_thresh
     blk_th = params.blink_thresh
+    max_gaze_uv = 55.0 * abs(k)
+
+    # Joint state [g, b] and 2x2 symmetric covariance [p_gg, p_gb; p_gb, p_bb]
+    g = 0.0
+    b = float(eog[0])
+    p_gg = 100.0
+    p_gb = 0.0
+    p_bb = 2500.0
+
+    # Strictly causal robust velocity scale for saccade/blink detection
+    vel_var = 400.0
+    alpha_vel = 1.0 / (15.0 * fs)
+    prev_y = float(eog[0])
+    blink_cd = 0
+    sac_cd = 0
 
     for t in range(n):
         y = float(eog[t])
@@ -227,44 +230,73 @@ def run_dual_kalman_1d(
 
         vel_std = max(vel_var ** 0.5, 1.0)
         z_vel = abs(dy) / vel_std
-        # Update causal robust velocity scale (Huber-clipped at 2.5 sigma)
-        eff_dy = dy if abs(dy) <= 2.5 * vel_std else (2.5 * vel_std if dy > 0 else -2.5 * vel_std)
-        vel_var = (1.0 - alpha_vel) * vel_var + alpha_vel * (eff_dy * eff_dy)
 
-        is_blink = z_vel > blk_th
-        is_saccade = (not is_blink) and (z_vel > sac_th)
+        # Trigger blink cooldown on sharp spike OR extreme excursion from current baseline
+        if z_vel > blk_th or abs(y - b) > max_gaze_uv:
+            blink_cd = blink_cd_max
+        elif blink_cd > 0:
+            blink_cd -= 1
 
-        # ---- 1. State KF (Ocular Gaze Angle) ----
-        g_pred = a_g * g
+        if blink_cd == 0:
+            # Update causal velocity scale only outside blink transients
+            eff_dy = dy if abs(dy) <= 2.5 * vel_std else (2.5 * vel_std if dy > 0 else -2.5 * vel_std)
+            vel_var = (1.0 - alpha_vel) * vel_var + alpha_vel * (eff_dy * eff_dy)
+
+            if z_vel > sac_th:
+                sac_cd = sac_hold_max
+            elif sac_cd > 0:
+                sac_cd -= 1
+
+        if blink_cd > 0:
+            # Hold gaze and baseline cleanly across blink peak & recovery
+            g_hat[t] = g
+            b_hat[t] = b
+            continue
+
+        is_saccade = sac_cd > 0
         q_g = q_sac_dt if is_saccade else q_fix_dt
-        p_g_pred = (a_g * a_g) * p_g + q_g
+        q_b = 0.0 if is_saccade else q_drift_dt
+        r_t = r_obs * 0.5 if is_saccade else r_obs
 
-        r_g = r_blink if is_blink else (r_obs * 0.5 if is_saccade else r_obs)
-        innov_g = (y - b) - k * g_pred
-        s_g = k2 * p_g_pred + r_g
-        kg = (p_g_pred * k) / s_g
-        g = g_pred + kg * innov_g
-        # Clamp to physical ocular range to prevent divergence on extreme artifacts
-        if g > 65.0:
-            g = 65.0
-        elif g < -65.0:
-            g = -65.0
-        p_g = (1.0 - kg * k) * p_g_pred
-
-        # ---- 2. Drift KF (Baseline Drift) ----
+        # Predict step: x^- = F x, P^- = F P F^T + Q
+        g_pred = a_g * g
         b_pred = b
-        p_b_pred = p_b + (0.0 if (is_blink or is_saccade) else q_drift_dt)
+        p_gg_p = a_g2 * p_gg + q_g
+        p_gb_p = a_g * p_gb
+        p_bb_p = p_bb + q_b
 
-        # Freeze drift update during saccades & blinks so gaze jumps don't leak into baseline
-        if not is_blink and not is_saccade:
-            innov_b = (y - k * g) - b_pred
-            s_b = p_b_pred + r_obs + k2 * p_g
-            kb = p_b_pred / s_b
-            b = b_pred + kb * innov_b
-            p_b = (1.0 - kb) * p_b_pred
+        # Update step: H = [k, 1]
+        innov = y - (k * g_pred + b_pred)
+        s = k2 * p_gg_p + 2.0 * k * p_gb_p + p_bb_p + r_t
+        inv_s = 1.0 / max(s, 1e-9)
+        kg = (k * p_gg_p + p_gb_p) * inv_s
+        kb = (k * p_gb_p + p_bb_p) * inv_s
+
+        g = g_pred + kg * innov
+        b = b_pred + kb * innov
+
+        # Clamp ocular angle to physical range
+        if g > 55.0:
+            g = 55.0
+        elif g < -55.0:
+            g = -55.0
+
+        # Covariance update: P = (I - K H) P^-
+        one_m_kgk = 1.0 - kg * k
+        new_p_gg = one_m_kgk * p_gg_p - kg * p_gb_p
+        new_p_gb = one_m_kgk * p_gb_p - kg * p_bb_p
+        new_p_bb = -kb * k * p_gb_p + (1.0 - kb) * p_bb_p
+
+        p_gg = new_p_gg if new_p_gg > 1e-6 else 1e-6
+        p_bb = new_p_bb if new_p_bb > 1e-6 else 1e-6
+        # Enforce Cauchy-Schwarz bound |p_gb| <= 0.999 * sqrt(p_gg * p_bb) for long-stream stability
+        max_cov = 0.999 * math.sqrt(p_gg * p_bb)
+        if new_p_gb > max_cov:
+            p_gb = max_cov
+        elif new_p_gb < -max_cov:
+            p_gb = -max_cov
         else:
-            b = b_pred
-            p_b = p_b_pred
+            p_gb = new_p_gb
 
         g_hat[t] = g
         b_hat[t] = b
@@ -279,13 +311,12 @@ def predict_dual_kalman_subject(
     *,
     use_head_pose: bool = False,
 ) -> Tuple[np.ndarray, float]:
-    """Run strictly causal 2D Dual Kalman Filter on a subject record."""
+    """Run strictly causal 2D State-Space Kalman Filter on a subject record."""
     t0 = time.perf_counter()
     gh, _ = run_dual_kalman_1d(rec.bipolar[:, 0], float(gains[0]), rec.fs, params)
     gv, _ = run_dual_kalman_1d(rec.bipolar[:, 1], float(gains[1]), rec.fs, params)
     pred = np.stack([gh, gv], axis=-1).astype(np.float32)
     if use_head_pose and rec.head_pose_rel is not None:
-        # Exact rigid-body head-pose compensation: gaze = eye_in_head - head_rel (matching dataset sign)
         pred = (pred - rec.head_pose_rel).astype(np.float32)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0 / len(rec.bipolar)
     return pred, elapsed_ms
@@ -297,15 +328,15 @@ def tune_dkf_on_validation(
     *,
     use_head_pose: bool = False,
 ) -> DKFParams:
-    """Grid-search DKF noise parameters strictly on the fold's validation subject(s)."""
+    """Grid-search KF noise & leak parameters strictly on the fold's validation subject(s)."""
     best_rmse = float("inf")
     best_params = DKFParams()
 
     for q_drift, q_sac, r_obs, leak in itertools.product(
-        (0.5, 2.0, 10.0, 50.0),
-        (100.0, 400.0, 1600.0),
-        (100.0, 400.0, 1600.0),
-        (0.002, 0.01, 0.03),
+        (2.0, 20.0, 150.0, 600.0),
+        (300.0, 1200.0, 4000.0),
+        (100.0, 500.0, 2000.0),
+        (0.01, 0.03, 0.08),
     ):
         cand = DKFParams(q_drift=q_drift, q_sac=q_sac, r_obs=r_obs, drift_leak=leak)
         rmses = []
@@ -320,11 +351,11 @@ def tune_dkf_on_validation(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Strictly causal Dual Kalman Filter LOSO baseline")
+    parser = argparse.ArgumentParser(description="Strictly causal Joint/Dual Kalman Filter LOSO baseline")
     parser.add_argument("--data_root", type=str, required=True)
     parser.add_argument("--save_dir", type=Path, required=True)
     parser.add_argument("--use_head_pose", action="store_true", help="Enable rigid-body head-pose compensation (NonStationary)")
-    parser.add_argument("--adaptive_scale", action="store_true", help="Apply causal online Huber scale normalization before DKF")
+    parser.add_argument("--adaptive_scale", action="store_true", help="Apply causal online Huber scale normalization before KF")
     parser.add_argument(
         "--cal_sec", type=float, default=0.0,
         help="0.0 = strictly zero-shot LOSO (population gains); >0 = per-subject gain calibration on initial cal_sec seconds",
@@ -355,7 +386,7 @@ def main() -> None:
     csv_path = save_dir / f"loso_dual_kalman_{mode_tag}{scale_tag}{hp_tag}.csv"
 
     print(
-        f"Dual Kalman Filter | Mode={mode_tag} | AdaptiveScale={args.adaptive_scale} "
+        f"Joint/Dual Kalman Filter | Mode={mode_tag} | AdaptiveScale={args.adaptive_scale} "
         f"| HeadPose={args.use_head_pose} | Subjects={len(subject_ids)}",
         flush=True,
     )
@@ -439,13 +470,13 @@ def main() -> None:
         "config": {**vars(args), "save_dir": str(save_dir), "model": "dual_kalman"},
         "code": code_identity(),
         "dataset_sha256": dataset_sha256,
-        "backend": "numpy_dual_kalman",
-        "params": 10,  # 2 sensitivity gains + 8 scalar KF noise/gate parameters
+        "backend": "numpy_joint_kalman",
+        "params": 11,  # 2 sensitivity gains + 9 scalar KF noise/gate parameters
         "metrics_csv": csv_path.name,
         "folds": manifest_folds,
     })
 
-    print("\n================ Dual Kalman Filter Summary (Mean ± Std) ================")
+    print("\n================ Joint/Dual Kalman Filter Summary (Mean ± Std) ================")
     print(f"  Steady 2D RMSE : {df['steady_2d_rmse'].mean():.3f} ± {df['steady_2d_rmse'].std(ddof=0):.3f}° (R2={df['steady_2d_r2'].mean():.3f})")
     print(f"  Steady H / V   : {df['steady_h_rmse'].mean():.3f}° / {df['steady_v_rmse'].mean():.3f}°")
     print(f"  All 2D RMSE    : {df['all_2d_rmse'].mean():.3f} ± {df['all_2d_rmse'].std(ddof=0):.3f}°")
