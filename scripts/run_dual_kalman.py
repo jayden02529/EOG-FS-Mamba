@@ -206,8 +206,8 @@ def run_dual_kalman_1d(
     blink_cd_max = max(1, int(round(params.blink_cooldown_s * fs)))
     sac_hold_max = max(1, int(round(params.sac_hold_s * fs)))
     sac_th = params.sac_thresh
-    blk_th = params.blink_thresh
-    max_gaze_uv = 55.0 * abs(k)
+    sac_phys_vel = 60.0 * abs(k)       # >= 60 deg/s is always a true saccade regardless of vel_std
+    blink_amp_uv = 38.0 * abs(k)       # Physical excursion above +/-38 deg (true gaze <= +/-27 deg)
 
     # Joint state [g, b] and 2x2 symmetric covariance [p_gg, p_gb; p_gb, p_bb]
     g = 0.0
@@ -216,7 +216,7 @@ def run_dual_kalman_1d(
     p_gb = 0.0
     p_bb = 2500.0
 
-    # Strictly causal robust velocity scale for saccade/blink detection
+    # Strictly causal robust velocity scale for saccade detection
     vel_var = 400.0
     alpha_vel = 1.0 / (15.0 * fs)
     prev_y = float(eog[0])
@@ -231,8 +231,8 @@ def run_dual_kalman_1d(
         vel_std = max(vel_var ** 0.5, 1.0)
         z_vel = abs(dy) / vel_std
 
-        # Trigger blink cooldown on sharp spike OR extreme excursion from current baseline
-        if z_vel > blk_th or abs(y - b) > max_gaze_uv:
+        # Trigger blink cooldown strictly on physical amplitude excursion (never kill real saccades via z_vel)
+        if abs(y - b) > blink_amp_uv:
             blink_cd = blink_cd_max
         elif blink_cd > 0:
             blink_cd -= 1
@@ -242,7 +242,7 @@ def run_dual_kalman_1d(
             eff_dy = dy if abs(dy) <= 2.5 * vel_std else (2.5 * vel_std if dy > 0 else -2.5 * vel_std)
             vel_var = (1.0 - alpha_vel) * vel_var + alpha_vel * (eff_dy * eff_dy)
 
-            if z_vel > sac_th:
+            if z_vel > sac_th or abs(dy) > sac_phys_vel:
                 sac_cd = sac_hold_max
             elif sac_cd > 0:
                 sac_cd -= 1
