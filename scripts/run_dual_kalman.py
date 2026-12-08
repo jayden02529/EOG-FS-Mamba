@@ -205,9 +205,10 @@ def run_dual_kalman_1d(
 
     blink_cd_max = max(1, int(round(params.blink_cooldown_s * fs)))
     sac_hold_max = max(1, int(round(params.sac_hold_s * fs)))
+    rollback_len = max(1, int(round(0.08 * fs)))  # ~80 ms causal history to rewind pre-blink rising edge
     sac_th = params.sac_thresh
     sac_phys_vel = 60.0 * abs(k)       # >= 60 deg/s is always a true saccade regardless of vel_std
-    blink_amp_uv = 38.0 * abs(k)       # Physical excursion above +/-38 deg (true gaze <= +/-27 deg)
+    blink_amp_uv = 35.0 * abs(k)       # Physical excursion above +/-35 deg (true gaze <= +/-27 deg)
 
     # Joint state [g, b] and 2x2 symmetric covariance [p_gg, p_gb; p_gb, p_bb]
     g = 0.0
@@ -216,12 +217,15 @@ def run_dual_kalman_1d(
     p_gb = 0.0
     p_bb = 2500.0
 
-    # Strictly causal robust velocity scale for saccade detection
+    # Strictly causal robust velocity scale and short pre-blink state ring buffer
     vel_var = 400.0
     alpha_vel = 1.0 / (15.0 * fs)
     prev_y = float(eog[0])
     blink_cd = 0
     sac_cd = 0
+    hist_g = [g] * rollback_len
+    hist_b = [b] * rollback_len
+    hist_idx = 0
 
     for t in range(n):
         y = float(eog[t])
@@ -231,13 +235,23 @@ def run_dual_kalman_1d(
         vel_std = max(vel_var ** 0.5, 1.0)
         z_vel = abs(dy) / vel_std
 
-        # Trigger blink cooldown strictly on physical amplitude excursion (never kill real saccades via z_vel)
+        # Trigger blink cooldown strictly on physical amplitude excursion
         if abs(y - b) > blink_amp_uv:
+            if blink_cd == 0:
+                # Rewind to strictly past (~80 ms prior) pre-blink state to undo rising-edge pull
+                g = hist_g[hist_idx]
+                b = hist_b[hist_idx]
+                sac_cd = 0
             blink_cd = blink_cd_max
         elif blink_cd > 0:
             blink_cd -= 1
 
         if blink_cd == 0:
+            # Save current causal state into ring buffer before updating
+            hist_g[hist_idx] = g
+            hist_b[hist_idx] = b
+            hist_idx = (hist_idx + 1) % rollback_len
+
             # Update causal velocity scale only outside blink transients
             eff_dy = dy if abs(dy) <= 2.5 * vel_std else (2.5 * vel_std if dy > 0 else -2.5 * vel_std)
             vel_var = (1.0 - alpha_vel) * vel_var + alpha_vel * (eff_dy * eff_dy)
@@ -248,7 +262,7 @@ def run_dual_kalman_1d(
                 sac_cd -= 1
 
         if blink_cd > 0:
-            # Hold gaze and baseline cleanly across blink peak & recovery
+            # Hold pre-blink gaze and baseline cleanly across blink peak & recovery
             g_hat[t] = g
             b_hat[t] = b
             continue
