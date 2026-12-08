@@ -208,7 +208,7 @@ def run_dual_kalman_1d(
     rollback_len = max(1, int(round(0.08 * fs)))  # ~80 ms causal history to rewind pre-blink rising edge
     sac_th = params.sac_thresh
     sac_phys_vel = 60.0 * abs(k)       # >= 60 deg/s is always a true saccade regardless of vel_std
-    blink_amp_uv = 35.0 * abs(k)       # Physical excursion above +/-35 deg (true gaze <= +/-27 deg)
+    blink_amp_uv = 30.0 * abs(k)       # Physical excursion above +/-30 deg (true gaze <= +/-27 deg)
 
     # Joint state [g, b] and 2x2 symmetric covariance [p_gg, p_gb; p_gb, p_bb]
     g = 0.0
