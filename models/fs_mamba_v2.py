@@ -156,11 +156,15 @@ class FSMambaV2(nn.Module):
         use_cnsso_head: bool = False,
         cnsso_alpha_min: float = 0.01,
         head_pose_slice: Optional[Tuple[int, int]] = None,
+        no_fast_branch: bool = False,
+        no_vel_gate: bool = False,
     ):
         super().__init__()
         self.in_channels = in_channels
         self.drift_subtraction = drift_subtraction
         self.use_cnsso_head = bool(use_cnsso_head)
+        self.no_fast_branch = bool(no_fast_branch)
+        self.no_vel_gate = bool(no_vel_gate)
 
         if head_pose_slice is not None:
             if not (
@@ -287,8 +291,15 @@ class FSMambaV2(nn.Module):
         else:
             vel_mag = torch.zeros_like(x_eog[:, :, :1])
 
-        gate = torch.sigmoid(self.gate_proj(torch.cat([h_fast, h_slow, vel_mag], dim=-1)))
-        h_fused = gate * h_fast + (1.0 - gate) * h_slow
+        if self.no_fast_branch:
+            gate = torch.zeros_like(h_slow)
+            h_fused = h_slow
+        elif self.no_vel_gate:
+            gate = torch.full_like(h_slow, 0.5)
+            h_fused = 0.5 * h_fast + 0.5 * h_slow
+        else:
+            gate = torch.sigmoid(self.gate_proj(torch.cat([h_fast, h_slow, vel_mag], dim=-1)))
+            h_fused = gate * h_fast + (1.0 - gate) * h_slow
 
         hp_gate: Optional[torch.Tensor] = None
         if self.hp_stream is not None and x_hp is not None:

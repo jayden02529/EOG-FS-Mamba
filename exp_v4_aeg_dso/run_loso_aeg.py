@@ -36,13 +36,18 @@ from data.dataset import (
     compute_late_transition_mask,
 )
 from exp_v4_aeg_dso.aeg_dso import load_all_subjects_aeg
-from models.fs_mamba_v2 import FSMambaV2
+from models.baselines import BASELINE_MODELS
 from train_loso import (
+    build_model,
+    code_identity,
     compute_loss,
     compute_metrics,
+    data_checksums,
     predict_stream_zeroshot,
     set_seed,
+    sha256_file,
     update_ema,
+    write_manifest,
 )
 
 
@@ -61,17 +66,12 @@ def train_one_fold(
     train_records: List[SubjectRecord],
     val_records: List[SubjectRecord],
     device: torch.device,
-) -> FSMambaV2:
+) -> torch.nn.Module:
     in_ch = train_records[0].features.shape[-1]
     hp_slice = train_records[0].head_pose_slice if args.use_head_pose and args.hp_fusion == "dual_stream" else None
-    model = FSMambaV2(
+    model = build_model(
+        args,
         in_channels=in_ch,
-        d_model=args.d_model,
-        n_slow_layers=args.n_layers,
-        d_state=args.d_state,
-        dropout=args.dropout,
-        force_pytorch=args.force_pytorch,
-        drift_subtraction=True,
         vel_slice=train_records[0].vel_slice,
         head_pose_slice=hp_slice,
     ).to(device)
@@ -85,7 +85,7 @@ def train_one_fold(
         ds_records,
         win_sec=args.win_sec,
         stride_sec=args.stride_sec,
-        augment=True,
+        augment=not args.no_augment,
         mask_aug=not args.no_mask_aug,
         rot_deg=args.rot_deg,
         late_transition_masks=late_masks,
@@ -120,6 +120,7 @@ def train_one_fold(
                 aux,
                 drift_b,
                 steady_b,
+                lambda_vel=args.lambda_vel,
                 lambda_drift=args.lambda_drift,
                 late_transition_mask=late_b,
                 late_transition_weight=args.late_transition_weight,
@@ -162,9 +163,15 @@ def train_one_fold(
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Standalone LOSO runner for AEG-DSO + sealed FS-Mamba v2")
+    parser = argparse.ArgumentParser(description="Standalone LOSO runner for AEG-DSO + arbitrary backbone")
     parser.add_argument("--data_root", type=str, required=True)
     parser.add_argument("--save_dir", type=str, required=True)
+    parser.add_argument(
+        "--model",
+        type=str,
+        default="fs_mamba_v2",
+        choices=["mamba_v0", "fs_mamba_v1", "fs_mamba_v2", "fs_mamba_v3", *BASELINE_MODELS],
+    )
     # AEG-DSO parameters
     parser.add_argument("--k_slip", type=float, default=1.5)
     parser.add_argument("--boost_gain", type=float, default=5.0)
@@ -176,10 +183,15 @@ def main() -> None:
     parser.add_argument("--head_pose_mode", type=str, default="causal_decoupled")
     parser.add_argument("--hp_fusion", type=str, default="early", choices=["early", "dual_stream"])
     parser.add_argument("--no_mask_aug", action="store_true")
+    parser.add_argument("--no_augment", action="store_true")
+    parser.add_argument("--no_drift_subtraction", action="store_true")
+    parser.add_argument("--no_fast_branch", action="store_true")
+    parser.add_argument("--no_vel_gate", action="store_true")
     parser.add_argument("--rot_deg", type=float, default=0.0)
     parser.add_argument("--gaze_loss", type=str, default="euc_mix")
     parser.add_argument("--cs3_weight", type=float, default=0.5)
     parser.add_argument("--late_transition_weight", type=float, default=0.3)
+    parser.add_argument("--lambda_vel", type=float, default=0.15)
     parser.add_argument("--lambda_drift", type=float, default=0.1)
     parser.add_argument("--ema_decay", type=float, default=0.985)
     parser.add_argument("--rt_ms", type=float, default=250.0)
@@ -195,6 +207,7 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=1e-3)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--force_pytorch", action="store_true")
+    parser.add_argument("--resume", action="store_true", help="Skip folds with existing .pt and _predictions.npz")
     parser.add_argument("--device", choices=["auto", "cpu", "mps", "cuda"], default="auto")
     args = parser.parse_args()
 
@@ -231,66 +244,109 @@ def main() -> None:
     vel_slice = records[subject_ids[0]].vel_slice
     hp_slice = records[subject_ids[0]].head_pose_slice if args.use_head_pose and args.hp_fusion == "dual_stream" else None
 
-    probe = FSMambaV2(
-        in_channels=in_ch,
-        d_model=args.d_model,
-        n_slow_layers=args.n_layers,
-        d_state=args.d_state,
-        dropout=args.dropout,
-        force_pytorch=args.force_pytorch,
-        vel_slice=vel_slice,
-        head_pose_slice=hp_slice,
-    )
+    probe = build_model(args, in_channels=in_ch, vel_slice=vel_slice, head_pose_slice=hp_slice)
     n_params = sum(p.numel() for p in probe.parameters())
+    backend_name = probe.backend_name
     print(
-        f"Device={device} | Backend={probe.backend_name} | Params={n_params:,} "
+        f"Device={device} | Model={args.model} | Backend={backend_name} | Params={n_params:,} "
         f"| AEG-DSO(k={args.k_slip}, b={args.boost_gain}, apply_v={args.apply_v}, scale={args.scale_mode}) "
         f"| Subjects={len(subject_ids)}",
         flush=True,
     )
     del probe
 
+    dataset_sha256 = data_checksums(Path(args.data_root), subject_ids, args.use_head_pose)
+    manifest_path = save_dir / "manifest.json"
+    manifest = {
+        "format_version": 1,
+        "complete": False,
+        "replay_of": None,
+        "config": {
+            **vars(args),
+            "frontend": "aeg_dso_asym_8ch",
+            "downsample": 4,
+            "num_val": 1,
+            "geom_norm": False,
+            "no_blink_suppress": False,
+            "full_stream": True,
+            "tta_mode": "none",
+            "vcm_mode": "none",
+            "cnsso_head": False,
+        },
+        "code": code_identity(),
+        "dataset_sha256": dataset_sha256,
+        "device": str(device),
+        "torch_version": str(torch.__version__),
+        "backend": backend_name,
+        "params": n_params,
+        "source_scale_mode": args.scale_mode,
+        "eval_scale_mode": args.scale_mode,
+        "metrics_csv": "loso_aeg_metrics.csv",
+        "folds": {},
+    }
+    write_manifest(manifest_path, manifest)
+
     rows = []
     for fold_idx, test_sid in enumerate(subject_ids):
         rem = [s for s in subject_ids if s != test_sid]
         val_sids = [rem[fold_idx % len(rem)]]
         train_sids = [s for s in rem if s not in val_sids]
-
-        print(f"\n[Fold {fold_idx + 1}/{len(subject_ids)}] Test={test_sid} | Val={val_sids[0]} | Train={len(train_sids)}", flush=True)
+        split = {"train": train_sids, "val": val_sids, "test": test_sid}
         fold_seed = (args.seed + fold_idx) % 2**32
-        set_seed(fold_seed)
-
-        model = train_one_fold(args, [records[s] for s in train_sids], [records[s] for s in val_sids], device)
-        torch.save(model.state_dict(), save_dir / f"aeg_fold-{test_sid}.pt")
-
+        ckpt_path = save_dir / f"aeg_fold-{test_sid}.pt"
+        pred_path = save_dir / f"aeg_fold-{test_sid}_predictions.npz"
         test_rec = records[test_sid]
-        pred, ms_per_frame = predict_stream_zeroshot(model, test_rec, device, full_stream=True)
+
+        if args.resume and ckpt_path.is_file() and pred_path.is_file():
+            print(f"\n[Fold {fold_idx + 1}/{len(subject_ids)}] Test={test_sid} | RESUMED from existing files", flush=True)
+            with np.load(pred_path) as cached:
+                pred = cached["pred"]
+            ms_per_frame = float("nan")
+        else:
+            print(f"\n[Fold {fold_idx + 1}/{len(subject_ids)}] Test={test_sid} | Val={val_sids[0]} | Train={len(train_sids)}", flush=True)
+            set_seed(fold_seed)
+            model = train_one_fold(args, [records[s] for s in train_sids], [records[s] for s in val_sids], device)
+            torch.save(model.state_dict(), ckpt_path)
+            pred, ms_per_frame = predict_stream_zeroshot(model, test_rec, device, full_stream=True)
+            np.savez_compressed(
+                pred_path,
+                pred=pred,
+                target=test_rec.targets,
+                control_signal=test_rec.control_signal,
+                steady_mask=test_rec.steady_mask,
+                fs=test_rec.fs,
+            )
+
         metrics = compute_metrics(pred, test_rec.targets, test_rec.control_signal, test_rec.steady_mask)
         metrics["subject"] = test_sid
         metrics["ms_per_frame"] = ms_per_frame
         rows.append(metrics)
-
-        np.savez_compressed(
-            save_dir / f"aeg_fold-{test_sid}_predictions.npz",
-            pred=pred,
-            target=test_rec.targets,
-            control_signal=test_rec.control_signal,
-            steady_mask=test_rec.steady_mask,
-            fs=test_rec.fs,
-        )
+        manifest["folds"][test_sid] = {
+            "split": split,
+            "seed": fold_seed,
+            "checkpoint": {"file": ckpt_path.name, "sha256": sha256_file(ckpt_path)},
+            "predictions": pred_path.name,
+            "ms_per_frame": ms_per_frame,
+        }
         print(
             f"  --> Test {test_sid} Steady | H={metrics['steady_h_rmse']:.2f}° V={metrics['steady_v_rmse']:.2f}° "
             f"2D={metrics['steady_2d_rmse']:.2f}° (R2={metrics['steady_2d_r2']:.3f}) | {ms_per_frame:.4f} ms/f",
             flush=True,
         )
         pd.DataFrame(rows).to_csv(save_dir / "loso_aeg_metrics.csv", index=False)
+        write_manifest(manifest_path, manifest)
 
+    manifest["complete"] = True
+    write_manifest(manifest_path, manifest)
     df = pd.DataFrame(rows)
     summary = {
         "config": vars(args),
         "params": n_params,
         "steady_2d_rmse_mean": float(df["steady_2d_rmse"].mean()),
+        "steady_2d_rmse_std_ddof0": float(df["steady_2d_rmse"].std(ddof=0)),
+        "steady_2d_rmse_std_ddof1": float(df["steady_2d_rmse"].std(ddof=1)),
         "steady_2d_rmse_std": float(df["steady_2d_rmse"].std(ddof=0)),
+        "all_2d_rmse_mean": float(df["all_2d_rmse"].mean()),
         "steady_h_rmse_mean": float(df["steady_h_rmse"].mean()),
         "steady_v_rmse_mean": float(df["steady_v_rmse"].mean()),
         "steady_2d_r2_mean": float(df["steady_2d_r2"].mean()),

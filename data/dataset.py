@@ -13,7 +13,7 @@ import torch
 from torch.utils.data import Dataset
 
 
-FRONTEND_MODES = ("hpf", "dso_6ch", "dso_8ch", "dso_asym_8ch")
+FRONTEND_MODES = ("hpf", "dso_6ch", "dso_8ch", "dso_asym_8ch", "aeg_dso_asym_8ch")
 SCALE_MODES = ("fixed", "fixed_ema", "adaptive", "shared_fast_frozen")
 VCM_MODES = ("none", "zero", "causal")
 HEAD_POSE_MODES = ("raw", "causal_hpf", "vel_only", "causal_decoupled")
@@ -40,11 +40,11 @@ def resolve_dso_settings(
     theta = DSO_DEFAULT_THETA if dso_theta is None else dso_theta
     if not np.isfinite(theta) or theta <= 0.0:
         raise ValueError("DSO frequencies and theta must be finite and positive.")
-    if frontend == "dso_asym_8ch":
+    if frontend in ("dso_asym_8ch", "aeg_dso_asym_8ch"):
         if dso_f_slow is not None or dso_f_fast is not None:
             raise ValueError(
                 "--dso_f_slow and --dso_f_fast apply to symmetric DSO only. "
-                "dso_asym_8ch uses fixed per-axis frequencies."
+                f"{frontend} uses fixed per-axis frequencies."
             )
         return DSO_ASYM_FREQUENCIES_HZ.copy(), theta
 
@@ -200,6 +200,7 @@ def load_subject_record(
     dso_theta: Optional[float] = None,
     vcm_mode: str = "none",
     head_pose_mode: str = "raw",
+    hp_cutoff_hz: float = 0.01,
 ) -> SubjectRecord:
     """Load and causally preprocess a University of Malta EOG subject.
 
@@ -252,7 +253,26 @@ def load_subject_record(
         from data.dso import causal_online_scale_huber, velocity_gated_dso
 
         frequencies, theta = dso_settings
-        if isinstance(frequencies, dict):
+        if frontend == "aeg_dso_asym_8ch":
+            from exp_v4_aeg_dso.aeg_dso import velocity_gated_aeg_dso
+
+            qdc = [
+                np.concatenate(
+                    (
+                        velocity_gated_aeg_dso(
+                            bipolar[:, 0:1], fs, f_h, theta,
+                            k_slip=1.5, boost_gain=5.0, alpha_max=0.08,
+                        ),
+                        velocity_gated_aeg_dso(
+                            bipolar[:, 1:2], fs, f_v, theta,
+                            k_slip=1.5, boost_gain=-1.0, alpha_max=0.08,
+                        ),
+                    ),
+                    axis=-1,
+                )
+                for f_h, f_v in zip(frequencies["h"], frequencies["v"], strict=True)
+            ]
+        elif isinstance(frequencies, dict):
             qdc = [
                 np.concatenate(
                     (
@@ -318,7 +338,7 @@ def load_subject_record(
                 hp = hp[::downsample]
             if head_pose_mode in ("causal_hpf", "causal_decoupled"):
                 hp_rel = hp - hp[0:1]
-                hp_ac = causal_highpass_butter(hp_rel, fs=fs, cutoff_hz=0.01, order=2)
+                hp_ac = causal_highpass_butter(hp_rel, fs=fs, cutoff_hz=hp_cutoff_hz, order=2)
                 hp_norm = hp_ac / 20.0
                 if head_pose_mode == "causal_decoupled":
                     head_pose_dc = (hp_rel - hp_ac)[:, :2].astype(np.float32)
@@ -373,6 +393,7 @@ def load_all_subjects(
     dso_theta: Optional[float] = None,
     vcm_mode: str = "none",
     head_pose_mode: str = "raw",
+    hp_cutoff_hz: float = 0.01,
 ) -> Dict[str, SubjectRecord]:
     """Load all subject folders (S1, S2, ...) sorted numerically."""
     subj_dirs = sorted(
@@ -403,6 +424,7 @@ def load_all_subjects(
             dso_theta=dso_theta,
             vcm_mode=vcm_mode,
             head_pose_mode=head_pose_mode,
+            hp_cutoff_hz=hp_cutoff_hz,
         )
     return records
 

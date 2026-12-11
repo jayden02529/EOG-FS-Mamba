@@ -108,6 +108,8 @@ def build_model(
                 "use_cnsso_head": getattr(args, "cnsso_head", False),
                 "cnsso_alpha_min": getattr(args, "cnsso_alpha_min", DEFAULT_CNSSO_ALPHA_MIN),
                 "head_pose_slice": head_pose_slice if getattr(args, "hp_fusion", "early") == "dual_stream" else None,
+                "no_fast_branch": getattr(args, "no_fast_branch", False),
+                "no_vel_gate": getattr(args, "no_vel_gate", False),
             }
         return model_type(
             in_channels=in_channels,
@@ -548,6 +550,7 @@ def train_one_fold(
         args, in_channels, vel_slice=train_records[0].vel_slice, head_pose_slice=train_records[0].head_pose_slice,
     ).to(device)
     lambda_drift = getattr(args, "lambda_drift", 0.1)
+    lambda_vel = getattr(args, "lambda_vel", 0.15)
     val_chunk_sec = getattr(args, "tta_chunk_sec", TTA_CHUNK_SEC)
     overlap_sec = getattr(args, "overlap_sec", OVERLAP_SEC)
     full_stream = getattr(args, "full_stream", False)
@@ -568,7 +571,7 @@ def train_one_fold(
         ds_records,
         win_sec=args.win_sec,
         stride_sec=args.stride_sec,
-        augment=True,
+        augment=not getattr(args, "no_augment", False),
         mask_aug=not args.no_mask_aug,
         rot_deg=args.rot_deg,
         late_transition_masks=late_transition_masks,
@@ -596,7 +599,7 @@ def train_one_fold(
             optimizer.zero_grad()
             pred, aux = model(xb)
             loss = compute_loss(
-                pred, yb, aux, drift_b, steady_b, lambda_drift=lambda_drift,
+                pred, yb, aux, drift_b, steady_b, lambda_vel=lambda_vel, lambda_drift=lambda_drift,
                 late_transition_mask=late[0].to(device) if late else None,
                 late_transition_weight=late_transition_weight,
                 control_signal=cs_b.to(device) if cs3_weight != DEFAULT_CS3_WEIGHT else cs_b,
@@ -760,8 +763,12 @@ def main() -> None:
         help="Head_Pose fusion architecture on fs_mamba_v2: early (shared concat) or dual_stream (independent causal kinematic encoder + zero-init Gated FiLM) (default early, inherited on replay)",
     )
     parser.add_argument("--no_blink_suppress", action="store_true", help="Disable zero-delay soft blink compression (for ablation)")
+    parser.add_argument("--lambda_vel", type=float, default=0.15, help="Weight of the velocity consistency loss")
     parser.add_argument("--lambda_drift", type=float, default=0.1, help="Weight of the supervised drift loss")
     parser.add_argument("--no_drift_subtraction", action="store_true", help="Disable v2/v3 angle subtraction while keeping the drift head")
+    parser.add_argument("--no_fast_branch", action="store_true", help="Ablation: disable Fast TCN branch in fs_mamba_v2")
+    parser.add_argument("--no_vel_gate", action="store_true", help="Ablation: fix Fast-Slow fusion gate to 0.5 in fs_mamba_v2")
+    parser.add_argument("--no_augment", action="store_true", help="Ablation: disable all training augmentations")
     parser.add_argument("--rt_ms", type=float, default=250.0, help="Physiological reaction-time transition window (ms)")
     parser.add_argument(
         "--late_transition_weight", type=float, default=None,
@@ -870,7 +877,7 @@ def main() -> None:
             "model", "frontend", "d_model", "n_layers", "d_state", "dropout", "num_val", "downsample", "rt_ms",
             "use_head_pose", "no_blink_suppress", "geom_norm", "no_drift_subtraction",
         )
-        if args.frontend == "dso_asym_8ch":
+        if args.frontend in ("dso_asym_8ch", "aeg_dso_asym_8ch"):
             replay_keys += ("leak_frequencies_hz",)
         if is_v3:
             replay_keys += V3_ABLATION_KEYS
